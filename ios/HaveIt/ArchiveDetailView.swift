@@ -1,0 +1,557 @@
+import QuickLook
+import SwiftUI
+
+// Peek (feature 2) + Nested archives (feature 5): browse inside an
+// archive, preview/share single files, extract all/selected, Storage
+// Saver, Doctor. Tapping an inner archive opens it without extracting
+// the outer one (inner entry goes to temp, depth-limited).
+
+struct ArchiveDetailView: View {
+    let archive: URL
+    var depth: Int = 0
+
+    @EnvironmentObject private var recents: RecentStore
+    @Environment(\.haveAccent) private var accent
+    @Environment(\.dismiss) private var dismiss
+    @AppStorage("haveitExtractToFolder") private var extractToFolder = false
+    @AppStorage("haveitDeleteAfter") private var deleteAfter = false
+    @AppStorage("haveitBombWarning") private var bombWarning = true
+    @AppStorage("haveitStorageSaverDefault") private var storageSaverDefault = false
+
+    @State private var format: ArchiveFormat?
+    @State private var entries: [ArchiveEntry] = []
+    @State private var loadError: String?
+    @State private var search = ""
+    @State private var selected: Set<String> = []
+    @State private var selecting = false
+    @State private var password = ""
+    @State private var needsPassword = false
+    @State private var showingPasswordPrompt = false
+    @State private var previewURL: URL?
+    @State private var nestedArchive: URL?
+    @State private var confirmStorageSaver = false
+    @State private var confirmBomb: (() -> Void)?
+    @State private var doctorReport: DoctorReport?
+    @State private var showingDoctor = false
+    @StateObject private var job = JobState()
+    @State private var showingJob = false
+
+    private var filtered: [ArchiveEntry] {
+        search.isEmpty ? entries
+            : entries.filter { $0.path.localizedCaseInsensitiveContains(search) }
+    }
+    private var totalSize: Int64 { entries.reduce(0) { $0 + $1.size } }
+    private var encrypted: Bool { entries.contains { $0.encrypted } }
+
+    var body: some View {
+        ZStack {
+            Backdrop()
+            VStack(spacing: 12) {
+                header
+                if let loadError {
+                    errorCard(loadError)
+                } else {
+                    searchBar
+                    entryList
+                    actionBar
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+        }
+        .navigationBarHidden(true)
+        .task { await load() }
+        .quickLookPreview($previewURL)
+        .sheet(item: $nestedArchive) { url in
+            NavigationStack {
+                ArchiveDetailView(archive: url, depth: depth + 1)
+            }
+        }
+        .sheet(isPresented: $showingJob) {
+            ProgressSheet(job: job)
+        }
+        .sheet(isPresented: $showingDoctor) {
+            doctorSheet
+        }
+        .alert("Password needed", isPresented: $showingPasswordPrompt) {
+            SecureField("Archive password", text: $password)
+            Button("Open") { Task { await load() } }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This archive is encrypted. Enter its password to peek inside.")
+        }
+        .alert("Storage Saver", isPresented: $confirmStorageSaver) {
+            Button("Extract + clean behind", role: .destructive) {
+                runExtract(selected: nil, storageSaver: true)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(storageSaverWarning)
+        }
+        .alert("Archive bomb warning", isPresented: .constant(confirmBomb != nil)) {
+            Button("Extract anyway", role: .destructive) {
+                let action = confirmBomb
+                confirmBomb = nil
+                action?()
+            }
+            Button("Cancel", role: .cancel) { confirmBomb = nil }
+        } message: {
+            Text("This archive expands to \(byteString(totalSize)) from \(byteString(ArchiveEngine.fileSize(archive))). That's a huge expansion ratio — only continue if you trust it.")
+        }
+    }
+
+    private var storageSaverWarning: String {
+        if format == .zip {
+            return "HaveIt extracts file-by-file while cleaning the already-extracted parts of its copy of the archive behind it, so storage doesn't double. The archive copy is consumed and deleted. Your original file outside HaveIt is untouched."
+        }
+        return "Storage Saver cleaning-behind works on ZIP. For \(format?.rawValue ?? "this format") HaveIt extracts, then deletes its copy of the archive. Your original file outside HaveIt is untouched."
+    }
+
+    private var header: some View {
+        HStack(spacing: 12) {
+            Button {
+                dismiss()
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.headline)
+                    .frame(width: 40, height: 40)
+            }
+            .haveCard(cornerRadius: 14)
+            .accessibilityLabel("Back")
+            VStack(alignment: .leading, spacing: 2) {
+                Text(archive.lastPathComponent)
+                    .font(.headline).lineLimit(1)
+                Text("\(format?.rawValue ?? "…") · \(entries.filter { !$0.isDirectory }.count) files · \(byteString(totalSize))\(depth > 0 ? " · nested level \(depth)" : "")")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button {
+                runDoctor()
+            } label: {
+                Image(systemName: "stethoscope")
+                    .font(.headline)
+                    .frame(width: 40, height: 40)
+            }
+            .haveCard(cornerRadius: 14)
+            .accessibilityLabel("Doctor — scan and repair")
+        }
+    }
+
+    private func errorCard(_ message: String) -> some View {
+        VStack(spacing: 14) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.largeTitle).foregroundStyle(.orange)
+            Text(message).multilineTextAlignment(.center)
+            if needsPassword {
+                Button("Enter password") { showingPasswordPrompt = true }
+                    .font(.headline)
+                    .padding(.horizontal, 22).padding(.vertical, 12)
+                    .background(accent, in: Capsule())
+                    .foregroundStyle(.black)
+            }
+            Button("Run Doctor") { runDoctor() }
+                .font(.headline)
+        }
+        .padding(22)
+        .frame(maxWidth: .infinity)
+        .haveGlass()
+        .padding(.top, 30)
+        Spacer()
+    }
+
+    private var searchBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+            TextField("Search inside archive", text: $search)
+                .autocorrectionDisabled()
+            Button(selecting ? "Done" : "Select") {
+                selecting.toggle()
+                if !selecting { selected.removeAll() }
+            }
+            .font(.subheadline.weight(.semibold))
+        }
+        .padding(.horizontal, 16).padding(.vertical, 11)
+        .haveCard(cornerRadius: 999)
+    }
+
+    private var entryList: some View {
+        ScrollView {
+            LazyVStack(spacing: 8) {
+                ForEach(filtered) { entry in
+                    entryRow(entry)
+                }
+                if filtered.isEmpty {
+                    Text(entries.isEmpty ? "Empty archive." : "No files match.")
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 30)
+                }
+            }
+            .padding(.bottom, 6)
+        }
+    }
+
+    private func entryRow(_ entry: ArchiveEntry) -> some View {
+        HStack(spacing: 12) {
+            if selecting, !entry.isDirectory {
+                Button {
+                    if selected.contains(entry.path) {
+                        selected.remove(entry.path)
+                    } else {
+                        selected.insert(entry.path)
+                    }
+                } label: {
+                    Image(systemName: selected.contains(entry.path)
+                          ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(selected.contains(entry.path)
+                                         ? accent : Color.secondary)
+                        .font(.title3)
+                }
+                .accessibilityLabel(selected.contains(entry.path) ? "Deselect" : "Select")
+            }
+            Image(systemName: entry.isDirectory ? "folder.fill"
+                  : (isArchiveName(entry.name) ? "archivebox.fill" : "doc.fill"))
+                .foregroundStyle(entry.isDirectory ? accent : Color.secondary)
+                .frame(width: 28)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(entry.path).font(.subheadline).lineLimit(1)
+                Text(entry.isDirectory ? "Folder"
+                     : "\(byteString(entry.size))\(entry.encrypted ? " · encrypted" : "")\(isArchiveName(entry.name) ? " · tap to open inside" : "")")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            if !entry.isDirectory {
+                Button {
+                    peek(entry)
+                } label: {
+                    Image(systemName: isArchiveName(entry.name)
+                          ? "archivebox" : "eye")
+                }
+                .accessibilityLabel(isArchiveName(entry.name)
+                                    ? "Open nested archive" : "Preview")
+                Button {
+                    share(entry)
+                } label: {
+                    Image(systemName: "square.and.arrow.up")
+                }
+                .accessibilityLabel("Share file")
+            }
+        }
+        .padding(12)
+        .haveCard(cornerRadius: 16)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if selecting, !entry.isDirectory {
+                if selected.contains(entry.path) {
+                    selected.remove(entry.path)
+                } else {
+                    selected.insert(entry.path)
+                }
+            } else if !entry.isDirectory {
+                peek(entry)
+            }
+        }
+    }
+
+    private var actionBar: some View {
+        VStack(spacing: 9) {
+            Button {
+                if selecting, !selected.isEmpty {
+                    runExtract(selected: selected, storageSaver: false)
+                } else if storageSaverDefault {
+                    confirmStorageSaver = true
+                } else {
+                    runExtract(selected: nil, storageSaver: false)
+                }
+            } label: {
+                Text(selecting && !selected.isEmpty
+                     ? "Extract \(selected.count) selected"
+                     : (storageSaverDefault ? "Extract (Storage Saver)" : "Extract all"))
+                    .font(.headline)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 16)
+                    .background(accent, in: RoundedRectangle(
+                        cornerRadius: 18, style: .continuous))
+                    .foregroundStyle(.black)
+            }
+            HStack(spacing: 9) {
+                Button {
+                    confirmStorageSaver = true
+                } label: {
+                    Label("Storage Saver", systemImage: "internaldrive")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity).padding(.vertical, 12)
+                }
+                .haveCard(cornerRadius: 16)
+                Button {
+                    runDoctor()
+                } label: {
+                    Label("Doctor", systemImage: "stethoscope")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity).padding(.vertical, 12)
+                }
+                .haveCard(cornerRadius: 16)
+            }
+        }
+    }
+
+    private var doctorSheet: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    if let report = doctorReport {
+                        HStack(spacing: 10) {
+                            Image(systemName: report.healthy
+                                  ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+                                .foregroundStyle(report.healthy ? accent : Color.orange)
+                                .font(.title2)
+                            Text(report.healthy ? "Healthy \(report.format)"
+                                 : "Damaged \(report.format)")
+                                .font(.headline)
+                        }
+                        ForEach(report.lines, id: \.self) { line in
+                            Text(line).font(.subheadline)
+                        }
+                        if !report.recoveredEntries.isEmpty {
+                            Button {
+                                showingDoctor = false
+                                runRecover()
+                            } label: {
+                                Text("Extract recovered files")
+                                    .font(.headline)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 14)
+                                    .background(accent, in: RoundedRectangle(
+                                        cornerRadius: 16, style: .continuous))
+                                    .foregroundStyle(.black)
+                            }
+                            .padding(.top, 8)
+                        }
+                    } else {
+                        ProgressView()
+                    }
+                }
+                .padding(20)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .navigationTitle("Doctor")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { showingDoctor = false }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    // MARK: Actions
+
+    private func load() async {
+        let url = archive
+        let pass = password.isEmpty ? nil : password
+        do {
+            let result = try await Task.detached(priority: .userInitiated) {
+                try ArchiveEngine.list(url, password: pass)
+            }.value
+            format = result.format
+            entries = result.entries
+            loadError = nil
+            needsPassword = result.entries.contains { $0.encrypted } && pass == nil
+            if depth == 0 {
+                recents.add(url, format: result.format.rawValue)
+            }
+            if needsPassword { showingPasswordPrompt = true }
+        } catch let error as ArchiveError {
+            if case .encrypted = error {
+                needsPassword = true
+                loadError = "This archive is password-protected."
+                showingPasswordPrompt = true
+            } else if case .wrongPassword = error {
+                needsPassword = true
+                loadError = "Wrong password."
+                showingPasswordPrompt = true
+            } else {
+                loadError = error.localizedDescription
+            }
+            format = try? ArchiveEngine.detectFormat(url)
+        } catch {
+            loadError = error.localizedDescription
+        }
+    }
+
+    private func isArchiveName(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return [".zip", ".7z", ".rar", ".tar", ".tgz", ".tar.gz", ".tar.xz",
+                ".xz", ".gz", ".iso", ".ipa", ".apk", ".jar", ".epub", ".docx"]
+            .contains { lower.hasSuffix($0) }
+    }
+
+    private func peek(_ entry: ArchiveEntry) {
+        if isArchiveName(entry.name) {
+            guard depth < 5 else {
+                loadError = "Nested archive limit reached (5 levels) — extract this one first."
+                return
+            }
+            // Bomb protection: refuse absurd inner archives.
+            if bombWarning, entry.size > ArchiveEngine.freeSpace() {
+                loadError = "Inner archive is bigger than your free space."
+                return
+            }
+        }
+        let url = archive
+        let pass = password.isEmpty ? nil : password
+        job.start("Opening \(entry.name)…")
+        showingJob = true
+        Task {
+            do {
+                let temp = try await Task.detached(priority: .userInitiated) {
+                    try ArchiveEngine.extractSingle(url, entry: entry, password: pass)
+                }.value
+                job.finish(message: entry.name)
+                showingJob = false
+                if isArchiveName(entry.name) {
+                    nestedArchive = temp
+                } else {
+                    previewURL = temp
+                }
+            } catch {
+                job.fail(error)
+            }
+        }
+    }
+
+    private func share(_ entry: ArchiveEntry) {
+        let url = archive
+        let pass = password.isEmpty ? nil : password
+        job.start("Preparing \(entry.name)…")
+        showingJob = true
+        Task {
+            do {
+                let temp = try await Task.detached(priority: .userInitiated) {
+                    try ArchiveEngine.extractSingle(url, entry: entry, password: pass)
+                }.value
+                job.finish(message: entry.name)
+                showingJob = false
+                previewURL = temp
+            } catch {
+                job.fail(error)
+            }
+        }
+    }
+
+    private func runExtract(selected: Set<String>?, storageSaver: Bool) {
+        // Archive-bomb check: expansion ratio > 100x and > 1 GB.
+        let archiveSize = max(1, ArchiveEngine.fileSize(archive))
+        if bombWarning, selected == nil,
+           totalSize > 1_000_000_000, totalSize / archiveSize > 100 {
+            confirmBomb = { self.performExtract(selected: selected,
+                                                storageSaver: storageSaver) }
+            return
+        }
+        performExtract(selected: selected, storageSaver: storageSaver)
+    }
+
+    private func performExtract(selected: Set<String>?, storageSaver: Bool) {
+        let url = archive
+        let pass = password.isEmpty ? nil : password
+        let destination = ArchiveEngine.dedupedFolder(
+            ArchiveEngine.baseName(of: url),
+            in: AppDirs.extractRoot(toExtractedFolder: extractToFolder))
+        let needed = selected == nil ? totalSize
+            : entries.filter { selected!.contains($0.path) }.reduce(0) { $0 + $1.size }
+        let free = ArchiveEngine.freeSpace()
+        let isZip = format == .zip
+        if !storageSaver || !isZip {
+            if needed > free {
+                job.start("Extracting…")
+                showingJob = true
+                job.fail(ArchiveError.notEnoughSpace(needed: needed, free: free))
+                return
+            }
+        }
+        job.start("Extracting…")
+        showingJob = true
+        let control = job.control
+        let deleteAfterExtract = deleteAfter || (storageSaver && !isZip)
+        Task {
+            do {
+                let count = try await Task.detached(priority: .userInitiated) { () throws -> Int in
+                    let progress: ArchiveEngine.Progress = { fraction, label in
+                        Task { @MainActor in
+                            job.update(fraction: fraction, label: label)
+                        }
+                    }
+                    if storageSaver, isZip, selected == nil {
+                        return try StorageSaver.extractZipCleaningBehind(
+                            url, into: destination, password: pass,
+                            control: control, progress: progress)
+                    }
+                    let count = try ArchiveEngine.extract(
+                        url, selected: selected, into: destination, password: pass,
+                        control: control, progress: progress)
+                    if deleteAfterExtract {
+                        try? FileManager.default.removeItem(at: url)
+                    }
+                    return count
+                }.value
+                job.finish(message: "\(count) files extracted to \(destination.lastPathComponent)")
+                if storageSaver, isZip {
+                    recents.remove(RecentArchive(path: url.path, name: "",
+                                                 size: 0, format: "", date: Date()))
+                }
+            } catch {
+                job.fail(error)
+            }
+        }
+    }
+
+    private func runDoctor() {
+        let url = archive
+        let pass = password.isEmpty ? nil : password
+        job.start("Doctor scanning…")
+        showingJob = true
+        let control = job.control
+        Task {
+            let report = await Task.detached(priority: .userInitiated) {
+                Doctor.diagnose(url, password: pass, control: control) { fraction, label in
+                    Task { @MainActor in job.update(fraction: fraction, label: label) }
+                }
+            }.value
+            doctorReport = report
+            job.finish(message: "Doctor done")
+            showingJob = false
+            showingDoctor = true
+        }
+    }
+
+    private func runRecover() {
+        let url = archive
+        let pass = password.isEmpty ? nil : password
+        let destination = ArchiveEngine.dedupedFolder(
+            ArchiveEngine.baseName(of: url) + "-recovered",
+            in: AppDirs.extractRoot(toExtractedFolder: extractToFolder))
+        job.start("Recovering…")
+        showingJob = true
+        let control = job.control
+        Task {
+            do {
+                let count = try await Task.detached(priority: .userInitiated) { () throws -> Int in
+                    let progress: ArchiveEngine.Progress = { fraction, label in
+                        Task { @MainActor in job.update(fraction: fraction, label: label) }
+                    }
+                    if (try? ArchiveEngine.detectFormat(url)) == .zip {
+                        return try Doctor.extractRecoveredZip(
+                            url, into: destination, password: pass,
+                            control: control, progress: progress)
+                    }
+                    return try ArchiveEngine.extract(
+                        url, selected: nil, into: destination, password: pass,
+                        control: control, progress: progress)
+                }.value
+                job.finish(message: "\(count) files recovered to \(destination.lastPathComponent)")
+            } catch {
+                job.fail(error)
+            }
+        }
+    }
+}

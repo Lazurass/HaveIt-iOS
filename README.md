@@ -14,70 +14,71 @@ Gimme downloads it. HaveIt hands you what's inside.</p>
 
 <p align="center">
 <img src="https://img.shields.io/badge/platform-iOS%2017%2B-black" alt="iOS 17+">
-<img src="https://img.shields.io/badge/status-in%20development-A3E635" alt="In development">
+<img src="https://img.shields.io/github/v/release/Lazurass/HaveIt-iOS?include_prereleases&color=A3E635" alt="Release">
 <img src="https://img.shields.io/github/stars/Lazurass/HaveIt-iOS?style=flat&color=A3E635" alt="Stars">
 </p>
 
 ---
 
-HaveIt is a native iOS extractor built to open **every extractable file
+HaveIt is a native iOS extractor that opens **every extractable file
 type** on iPhone — not just ZIP. Pick any archive from Files, browse
 what's inside before extracting, pull out everything or just the files
 you want, and get them handed straight to you. Liquid Glass interface,
 acid-green accent, no accounts, no ads, everything on-device.
 
-> 🚧 **In development.** The first build is being cooked right now.
-> Formats below are the target list — each one only moves to
-> "supported" once it's actually tested extracting a real file.
-> No fake checkmarks.
+## Features
+
+- **Storage Saver** — a huge ZIP and not enough free space to extract
+  it the normal way? HaveIt extracts file-by-file while cleaning the
+  already-extracted parts of the archive behind it, so your storage
+  never needs to hold the archive and the extracted files at the same
+  time.
+- **Peek** — open any archive and browse inside it like a folder.
+  Preview photos, videos and docs, share a single file out — without
+  extracting anything. Zero extra storage.
+- **Nested archives** — archive inside an archive? Tap it in Peek and
+  open it right there, browse and extract from it without extracting
+  the outer archive first.
+- **Pack It** — reverse mode: pick files or a folder and create a ZIP
+  or 7Z archive, with an optional password (7Z) and split-into-parts
+  for huge archives.
+- **Doctor** — broken or corrupted archive that nothing else opens?
+  Doctor scans it, rebuilds the index, recovers every file that's
+  still readable, verifies CRC checksums and tells you exactly what's
+  dead.
+- **Extract all or selected** — with real progress, cancel, password
+  prompt for encrypted archives, free-space check, archive-bomb
+  warning, and zip-slip/symlink protection.
+- **Magic-byte detection** — HaveIt identifies the real format from the
+  file itself, not just the extension, so misnamed files still open.
+- **Files integration** — extracted files land in HaveIt's folder in
+  the Files app, ready to share or move anywhere. "Open in HaveIt"
+  works from any app.
+- **Liquid Glass** — real `glassEffect` headers, hero card and tab bar
+  on iOS 26+, frosted fallback below that. App color and appearance
+  options in Settings.
 
 ## Formats
 
-**Target list**
-
-- **Archives** — ZIP, 7z, RAR / RAR5, TAR, CAB, CPIO, AR, ISO 9660
-- **Compression** — GZIP, BZIP2, XZ, Zstandard, LZ4, LZMA
-- **Combined** — TAR.GZ, TAR.BZ2, TAR.XZ, TAR.ZST, TGZ, TBZ2, TXZ
-- **Packages** — IPA, APK, JAR, DEB, RPM payload, PKG
-- **Documents in disguise** — DOCX, XLSX, PPTX, EPUB, ODT and friends
+- **Archives** — ZIP, 7Z, RAR / RAR5, TAR, ISO 9660
+- **Compression** — GZIP, XZ
+- **Combined** — TAR.GZ, TGZ, TAR.XZ, TXZ
+- **Zip family** — IPA, APK, JAR, EPUB, DOCX, XLSX, PPTX, ODT, CBZ
   (they're ZIPs, HaveIt knows)
-- **Disc images** — ISO, Xbox 360 XGD
-- **Password-protected archives**, nested archives (archive inside an
-  archive), and split / multi-volume sets
-
-**Later**
-
-- DMG, MSI, EXE self-extractors, WBFS, NSP / XCI, split `.001` sets
-
-## Features (planned)
-
-- **Browse before you extract** — see every file, size and folder
-  inside an archive first; extract all or pick individual files
-- **Magic-byte detection** — HaveIt identifies the real format from the
-  file itself, not just the extension, so misnamed files still open
-- **Passwords** — encrypted ZIP / 7z / RAR with a clean password prompt
-- **Nested archives** — open an archive that's inside another archive
-  without extracting everything first
-- **Safety checks** — zip-slip / symlink protection, archive-bomb
-  warnings, and a free-space check before extracting
-- **Progress + cancel** — extraction runs off the main thread with a
-  real progress bar, never a frozen screen
-- **Files integration** — extracted files land in HaveIt's folder in
-  the Files app, ready to share or move anywhere
-- **Liquid Glass** — real `glassEffect` headers, tab bar and toolbars
-  on iOS 26+, frosted fallback below that
+- **Passwords** — encrypted ZIP (traditional), 7Z and RAR
 
 ## Install
 
-Unsigned IPAs will be published on the
-[Releases](https://github.com/Lazurass/HaveIt-iOS/releases) page —
-sideload with AltStore, SideStore, Feather or your signer of choice.
-First release coming soon.
+Grab the unsigned IPA from the
+[Releases](https://github.com/Lazurass/HaveIt-iOS/releases) page and
+sideload it with AltStore, SideStore, Feather or your signer of choice.
 
 ## Build
 
 Built with GitHub Actions on macOS runners (XcodeGen project in
-`ios/project.yml`), published as `HaveIt-unsigned.ipa` prereleases.
+`ios/project.yml`, build logic in `tools/build_ipa.sh`), published as
+`HaveIt-unsigned.ipa` prereleases. The engine self-test in
+`tools/selftest/` runs in CI against synthetic archives.
 
 ## Sister apps
 
