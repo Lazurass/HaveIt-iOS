@@ -27,21 +27,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="beta-${{ github.run_number }}"
-          NOTES=$(cat <<'EOF'
-          ## What's new in HaveIt v0.1
-
-          First release. Gimme downloads it — HaveIt hands you what's inside.
-
-          - **Storage Saver** — extract a ZIP while cleaning the already-extracted parts of the archive behind it, so storage never doubles
-          - **Peek** — browse inside any archive, preview and share single files without extracting
-          - **Nested archives** — tap an archive inside an archive and open it in place
-          - **Pack It** — create ZIP/7Z archives, 7Z password, split into parts
-          - **Doctor** — scan damaged archives, recover readable files, integrity + CRC checks
-          - Extracts ZIP, 7Z, RAR/RAR5, TAR, GZ, TAR.GZ, XZ, TAR.XZ, ISO and zip-family files (IPA/APK/JAR/EPUB/DOCX), passwords included
-          - Liquid Glass, acid-green, Home / Library / Settings
-
-          Unsigned IPA — sideload it.
-          EOF
-          )
-          gh release create "$TAG" ios/HaveIt-unsigned.ipa --title "HaveIt v0.1" --notes "$NOTES" --prerelease || gh release upload "$TAG" ios/HaveIt-unsigned.ipa --clobber
+          gh release create "beta-${{ github.run_number }}" \
+            ios/HaveIt-unsigned.ipa \
+            --prerelease \
+            --title "HaveIt v0.1" \
+            --notes "First release. Gimme downloads it, HaveIt hands you what is inside. Storage Saver, Peek, Nested archives, Pack It, Doctor. Extracts ZIP, 7Z, RAR, TAR, GZ, XZ, ISO, IPA/APK/DOCX with passwords. Liquid Glass. Unsigned IPA, sideload it."
