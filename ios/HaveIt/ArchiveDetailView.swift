@@ -137,6 +137,7 @@ struct ArchiveDetailView: View {
         }
     }
 
+    @ViewBuilder
     private func errorCard(_ message: String) -> some View {
         VStack(spacing: 14) {
             Image(systemName: "exclamationmark.triangle.fill")

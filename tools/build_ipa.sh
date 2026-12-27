@@ -38,6 +38,9 @@ cd ios
 xcodegen generate
 
 echo "== Build (unsigned) =="
+# Tee the log and re-emit compiler errors as GitHub annotations so the
+# exact failure is visible on the public run page without sign-in.
+set +e
 xcodebuild \
   -project HaveIt.xcodeproj \
   -scheme HaveIt \
@@ -47,7 +50,16 @@ xcodebuild \
   -destination "generic/platform=iOS" \
   CODE_SIGNING_ALLOWED=NO \
   CODE_SIGNING_REQUIRED=NO \
-  build
+  build 2>&1 | tee /tmp/haveit-build.log | tail -50
+BUILD_STATUS=${PIPESTATUS[0]}
+set -e
+if [ "$BUILD_STATUS" -ne 0 ]; then
+  grep -E "error:|BUILD FAILED|The following build commands failed" \
+    /tmp/haveit-build.log | head -30 | while IFS= read -r line; do
+      echo "::error::$line"
+    done
+  exit "$BUILD_STATUS"
+fi
 
 echo "== Package IPA =="
 APP=$(find DerivedData -name "HaveIt.app" -type d | head -1)
