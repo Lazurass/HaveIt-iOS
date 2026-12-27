@@ -11,6 +11,7 @@ swiftc -O \
   ios/HaveIt/ZipEngine.swift \
   ios/HaveIt/TarGzipIso.swift \
   ios/HaveIt/StorageSaver.swift \
+  tools/selftest/Stubs.swift \
   tools/selftest/main.swift \
   -o /tmp/haveit-selftest
 /tmp/haveit-selftest /tmp/haveit-test
