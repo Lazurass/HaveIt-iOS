@@ -6,14 +6,18 @@ cd "$(dirname "$0")/.."
 
 echo "== Engine self-test =="
 python3 tools/selftest/make_test_archives.py /tmp/haveit-test
-swiftc -O \
-  ios/HaveIt/Engine.swift \
-  ios/HaveIt/ZipEngine.swift \
-  ios/HaveIt/TarGzipIso.swift \
-  ios/HaveIt/StorageSaver.swift \
-  tools/selftest/Stubs.swift \
-  tools/selftest/main.swift \
-  -o /tmp/haveit-selftest
+# Hand list checked against the tree: every pure-Swift engine file the
+# self-test needs, plus stubs for the SPM-backed RAR/7z engines.
+SELFTEST_SOURCES=(
+  ios/HaveIt/Engine.swift
+  ios/HaveIt/ZipEngine.swift
+  ios/HaveIt/TarGzipIso.swift
+  ios/HaveIt/StorageSaver.swift
+  tools/selftest/Stubs.swift
+  tools/selftest/main.swift
+)
+for f in "${SELFTEST_SOURCES[@]}"; do test -f "$f"; done
+swiftc -O "${SELFTEST_SOURCES[@]}" -o /tmp/haveit-selftest
 /tmp/haveit-selftest /tmp/haveit-test
 
 echo "== Decode app icon =="
@@ -40,7 +44,9 @@ xcodebuild \
   -configuration Release \
   -sdk iphoneos \
   -derivedDataPath DerivedData \
+  -destination "generic/platform=iOS" \
   CODE_SIGNING_ALLOWED=NO \
+  CODE_SIGNING_REQUIRED=NO \
   build
 
 echo "== Package IPA =="

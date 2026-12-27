@@ -9,7 +9,10 @@ packages:
     branch: v2.11
   PLzmaSDK:
     url: https://github.com/OlehKulykov/PLzmaSDK
-    exactVersion: 1.5.1
+    # Pinned by revision (= tag 1.5.1), not exactVersion: PLzmaSDK's
+    # Package.swift uses unsafeFlags, which SwiftPM rejects in
+    # version-based dependencies but allows for revision pins.
+    revision: 66a9a1a309905dd257ac649c1876dd9806aeeec0
 schemes:
   HaveIt:
     build:
