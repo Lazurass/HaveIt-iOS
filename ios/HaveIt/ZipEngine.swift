@@ -63,12 +63,32 @@ enum ZipEngine {
             guard record.count == 56, record.u32le(0) == 0x06064B50 else {
                 throw ArchiveError.corrupt("ZIP64 record missing")
             }
-            entryCount = Int(record.u64le(32))
-            directorySize = Int64(record.u64le(40))
-            directoryOffset = Int64(record.u64le(48))
+            // Int64(exactly:): a bogus ZIP64 field > Int64.max must be a
+            // corrupt-archive error, not an overflow trap (beta-6 crash).
+            guard let count64 = Int64(exactly: record.u64le(32)),
+                  let size64 = Int64(exactly: record.u64le(40)),
+                  let offset64 = Int64(exactly: record.u64le(48)) else {
+                throw ArchiveError.corrupt("ZIP64 values out of range")
+            }
+            entryCount = Int(clamping: count64)
+            directorySize = size64
+            directoryOffset = offset64
+        }
+        // Self-extracting / prefixed ZIPs: central offsets are relative to
+        // the ZIP start, not the file start. Shift by the prefix length.
+        let eocdPosition = size - Int64(tailLength) + Int64(eocd)
+        var prefixShift: Int64 = 0
+        let expectedDirectoryEnd = ArchiveEngine.saturatingAdd(directoryOffset, directorySize)
+        if expectedDirectoryEnd < eocdPosition {
+            prefixShift = eocdPosition - expectedDirectoryEnd
+            directoryOffset = ArchiveEngine.saturatingAdd(directoryOffset, prefixShift)
+        }
+        guard entryCount >= 0, entryCount <= 2_000_000 else {
+            throw ArchiveError.corrupt("unreasonable entry count \(entryCount)")
         }
         guard directoryOffset >= 0, directorySize >= 0,
-              directoryOffset + directorySize <= size else {
+              directorySize <= 128 * 1024 * 1024,
+              ArchiveEngine.saturatingAdd(directoryOffset, directorySize) <= size else {
             throw ArchiveError.corrupt("central directory out of bounds")
         }
         let directory = try ArchiveEngine.readBytes(
@@ -102,24 +122,50 @@ enum ZipEngine {
                 let fieldID = directory.u16le(extraPos)
                 let fieldSize = Int(directory.u16le(extraPos + 2))
                 let fieldStart = extraPos + 4
+                guard fieldStart + fieldSize <= extraEnd else { break }
                 if fieldID == 0x0001 {
                     var cursor = fieldStart
+                    let fieldEnd = fieldStart + fieldSize
+                    func zip64Value() -> Int64? {
+                        guard cursor + 8 <= fieldEnd,
+                              let value = Int64(exactly: directory.u64le(cursor))
+                        else { return nil }
+                        cursor += 8
+                        return value
+                    }
                     if uncompressed == 0xFFFF_FFFF {
-                        uncompressed = Int64(directory.u64le(cursor)); cursor += 8
+                        guard let value = zip64Value() else {
+                            throw ArchiveError.corrupt("bad ZIP64 extra field")
+                        }
+                        uncompressed = value
                     }
                     if compressed == 0xFFFF_FFFF {
-                        compressed = Int64(directory.u64le(cursor)); cursor += 8
+                        guard let value = zip64Value() else {
+                            throw ArchiveError.corrupt("bad ZIP64 extra field")
+                        }
+                        compressed = value
                     }
                     if localOffset == 0xFFFF_FFFF {
-                        localOffset = Int64(directory.u64le(cursor)); cursor += 8
+                        guard let value = zip64Value() else {
+                            throw ArchiveError.corrupt("bad ZIP64 extra field")
+                        }
+                        localOffset = value
                     }
                 }
                 extraPos = fieldStart + fieldSize
             }
+            // Validate every untrusted size/offset before it is ever used
+            // as a seek target or allocation size.
+            guard compressed >= 0, compressed <= size,
+                  uncompressed >= 0, uncompressed <= (Int64(1) << 62),
+                  localOffset >= 0, localOffset < size else {
+                throw ArchiveError.corrupt("entry \(name) has out-of-range sizes/offsets")
+            }
             entries.append(ZipEntry(name: name, method: method, flags: flags, crc32: crc,
                                     compressedSize: compressed,
                                     uncompressedSize: uncompressed,
-                                    localHeaderOffset: localOffset,
+                                    localHeaderOffset: ArchiveEngine.saturatingAdd(
+                                        localOffset, prefixShift),
                                     externalAttributes: externalAttributes))
             pos = nameStart + nameLength + extraLength + commentLength
         }
@@ -139,7 +185,7 @@ enum ZipEngine {
                                into destination: URL, password: String?,
                                control: ExtractControl,
                                progress: @escaping ArchiveEngine.Progress) throws -> Int {
-        let total = max(1, wanted.reduce(0) { $0 + $1.compressedSize })
+        let total = max(1, ArchiveEngine.saturatingSum(wanted.map { $0.compressedSize }))
         var done: Int64 = 0
         var fileCount = 0
         let handle = try FileHandle(forReadingFrom: archive)
@@ -147,7 +193,8 @@ enum ZipEngine {
         for entry in wanted {
             try control.check()
             progress(Double(done) / Double(total), "ZIP · \(entry.name)")
-            done += entry.compressedSize
+            HaveLog.breadcrumb("zip extract entry \(entry.name) method=\(entry.method) compressed=\(entry.compressedSize) size=\(entry.uncompressedSize)")
+            done = ArchiveEngine.saturatingAdd(done, entry.compressedSize)
             if entry.isSymlink { continue }
             guard let target = ArchiveEngine.safeDestination(entryPath: entry.name,
                                                              in: destination) else { continue }
@@ -180,6 +227,12 @@ enum ZipEngine {
     private static func extractEntryInner(_ entry: ZipEntry, handle: FileHandle,
                                           to target: URL, password: String?,
                                           control: ExtractControl) throws {
+        let archiveSize = (try? handle.seekToEnd()) ?? 0
+        guard entry.localHeaderOffset >= 0,
+              UInt64(entry.localHeaderOffset) < archiveSize,
+              entry.compressedSize >= 0, entry.uncompressedSize >= 0 else {
+            throw ArchiveError.corrupt("entry \(entry.name) points outside the archive")
+        }
         try handle.seek(toOffset: UInt64(entry.localHeaderOffset))
         let local = handle.readData(ofLength: 30)
         guard local.count == 30, local.u32le(0) == 0x04034B50 else {
@@ -189,11 +242,16 @@ enum ZipEngine {
         let extraLength = Int(local.u16le(28))
         var dataOffset = entry.localHeaderOffset + 30 + Int64(nameLength + extraLength)
         var dataLength = entry.compressedSize
+        guard dataOffset >= 0, UInt64(dataOffset) <= archiveSize,
+              dataLength >= 0,
+              UInt64(dataLength) <= archiveSize - UInt64(dataOffset) else {
+            throw ArchiveError.corrupt("entry \(entry.name) data runs past end of archive")
+        }
 
         var crypto: ZipCrypto?
         if entry.encrypted {
             guard entry.method != 99 else {
-                throw ArchiveError.unsupported("AES-encrypted ZIP isn't supported in v0.1 (traditional ZipCrypto is).")
+                throw ArchiveError.unsupported("AES-encrypted ZIP isn't supported in v0.2 (traditional ZipCrypto is).")
             }
             guard let password, !password.isEmpty else { throw ArchiveError.encrypted }
             var cipher = ZipCrypto(password: password)
@@ -231,7 +289,7 @@ enum ZipEngine {
                                                   to: target, control: control,
                                                   transform: transform)
         case 99:
-            throw ArchiveError.unsupported("AES-encrypted ZIP isn't supported in v0.1.")
+            throw ArchiveError.unsupported("AES-encrypted ZIP isn't supported in v0.2.")
         default:
             throw ArchiveError.unsupported(
                 "ZIP compression method \(entry.method) isn't supported (stored/deflate only).")
@@ -288,8 +346,9 @@ enum ZipEngine {
                                 externalAttributes: 0))
                             // Jump past this entry's data when sizes are known.
                             if compressed > 0 {
-                                let skip = 30 + nameLength + extraLength + Int(compressed)
-                                i += max(skip, 4)
+                                let skip = 30 + nameLength + extraLength
+                                    + Int(clamping: compressed)
+                                i += max(min(skip, buffer.count), 4)
                                 continue
                             }
                         }
@@ -303,6 +362,7 @@ enum ZipEngine {
             carryBase = offset + Int64(chunk.count) - Int64(keep)
             offset += Int64(chunk.count)
         }
+        if found.count > 2_000_000 { found = Array(found.prefix(2_000_000)) }
         // De-duplicate by offset, keep order.
         var seen = Set<Int64>()
         return found.filter { seen.insert($0.localHeaderOffset).inserted }
@@ -318,7 +378,10 @@ enum ZipEngine {
         defer { try? out.close() }
         var central = Data()
         var offset: Int64 = 0
-        let total = max(1, files.reduce(0) { $0 + ArchiveEngine.fileSize($1.url) })
+        guard files.count <= 65_535 else {
+            throw ArchiveError.unsupported("ZIP Pack It supports up to 65,535 files per archive.")
+        }
+        let total = max(1, ArchiveEngine.saturatingSum(files.map { ArchiveEngine.fileSize($0.url) }))
         var done: Int64 = 0
 
         func append(_ data: Data) throws {
@@ -335,7 +398,11 @@ enum ZipEngine {
             try control.check()
             progress(Double(done) / Double(total), "Pack · \(file.archivePath)")
             let size = ArchiveEngine.fileSize(file.url)
-            done += size
+            guard size >= 0, size <= Int64(UInt32.max),
+                  file.archivePath.utf8.count <= 65_535 else {
+                throw ArchiveError.unsupported("File too large for ZIP Pack It (4 GB per file max): \(file.archivePath)")
+            }
+            done = ArchiveEngine.saturatingAdd(done, size)
             // Compress to a temp file first so sizes/CRC are known for headers.
             let temp = FileManager.default.temporaryDirectory
                 .appendingPathComponent("haveit-pack-\(UUID().uuidString)")
@@ -347,6 +414,10 @@ enum ZipEngine {
             var local = Data()
             local += u32(0x04034B50); local += u16(20); local += u16(0x0800) // UTF-8
             local += u16(method); local += u16(0); local += u16(0x21) // time/date
+            guard compressedSize >= 0, compressedSize <= Int64(UInt32.max),
+                  localOffset <= Int64(UInt32.max) else {
+                throw ArchiveError.unsupported("Archive too large for ZIP Pack It (4 GB max).")
+            }
             local += u32(crc); local += u32(UInt32(compressedSize))
             local += u32(UInt32(size)); local += u16(UInt16(nameData.count)); local += u16(0)
             local += nameData
@@ -373,6 +444,9 @@ enum ZipEngine {
         var end = Data()
         end += u32(0x06054B50); end += u16(0); end += u16(0)
         end += u16(UInt16(files.count)); end += u16(UInt16(files.count))
+        guard central.count <= Int(UInt32.max), centralOffset <= Int64(UInt32.max) else {
+            throw ArchiveError.unsupported("Archive too large for ZIP Pack It (4 GB max).")
+        }
         end += u32(UInt32(central.count)); end += u32(UInt32(centralOffset)); end += u16(0)
         try append(end)
         progress(1, "Done")

@@ -40,7 +40,7 @@ struct ArchiveDetailView: View {
         search.isEmpty ? entries
             : entries.filter { $0.path.localizedCaseInsensitiveContains(search) }
     }
-    private var totalSize: Int64 { entries.reduce(0) { $0 + $1.size } }
+    private var totalSize: Int64 { ArchiveEngine.saturatingSum(entries.map { $0.size }) }
     private var encrypted: Bool { entries.contains { $0.encrypted } }
 
     var body: some View {
@@ -309,7 +309,7 @@ struct ArchiveDetailView: View {
                                  : "Damaged \(report.format)")
                                 .font(.headline)
                         }
-                        ForEach(report.lines, id: \.self) { line in
+                        ForEach(Array(report.lines.enumerated()), id: \.offset) { _, line in
                             Text(line).font(.subheadline)
                         }
                         if !report.recoveredEntries.isEmpty {
@@ -356,6 +356,7 @@ struct ArchiveDetailView: View {
             }.value
             format = result.format
             entries = result.entries
+            HaveLog.log("listed \(url.lastPathComponent): \(result.entries.count) entries, total \(ArchiveEngine.saturatingSum(result.entries.map { $0.size })) bytes")
             loadError = nil
             needsPassword = result.entries.contains { $0.encrypted } && pass == nil
             if depth == 0 {
@@ -376,6 +377,7 @@ struct ArchiveDetailView: View {
             }
             format = try? ArchiveEngine.detectFormat(url)
         } catch {
+            HaveLog.log("list FAILED \(url.lastPathComponent): \(error.localizedDescription)")
             loadError = error.localizedDescription
         }
     }
@@ -459,7 +461,8 @@ struct ArchiveDetailView: View {
             ArchiveEngine.baseName(of: url),
             in: AppDirs.extractRoot(toExtractedFolder: extractToFolder))
         let needed = selected == nil ? totalSize
-            : entries.filter { selected!.contains($0.path) }.reduce(0) { $0 + $1.size }
+            : ArchiveEngine.saturatingSum(
+                entries.filter { selected!.contains($0.path) }.map { $0.size })
         let free = ArchiveEngine.freeSpace()
         let isZip = format == .zip
         if !storageSaver || !isZip {
@@ -495,12 +498,14 @@ struct ArchiveDetailView: View {
                     }
                     return count
                 }.value
+                HaveLog.log("extract DONE \(url.lastPathComponent): \(count) files -> \(destination.lastPathComponent)")
                 job.finish(message: "\(count) files extracted to \(destination.lastPathComponent)")
                 if storageSaver, isZip {
                     recents.remove(RecentArchive(path: url.path, name: "",
                                                  size: 0, format: "", date: Date()))
                 }
             } catch {
+                HaveLog.log("extract FAILED \(url.lastPathComponent): \(error.localizedDescription)")
                 job.fail(error)
             }
         }

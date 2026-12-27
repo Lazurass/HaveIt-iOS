@@ -19,7 +19,9 @@ enum TarEngine {
         var offset: Int64 = 0
         var pendingLongName: String?
         var pendingPaxPath: String?
+        let archiveSize = ArchiveEngine.fileSize(archive)
         while true {
+            guard offset >= 0, offset < archiveSize, entries.count <= 2_000_000 else { break }
             try handle.seek(toOffset: UInt64(offset))
             let header = handle.readData(ofLength: 512)
             if header.count < 512 { break }
@@ -28,15 +30,24 @@ enum TarEngine {
             pendingLongName = nil
             pendingPaxPath = nil
             let size = parseSize(header)
+            guard size >= 0, size <= (Int64(1) << 62) else {
+                throw ArchiveError.corrupt("TAR entry size out of range")
+            }
             let typeFlag = header[156]
             let dataOffset = offset + 512
             switch typeFlag {
             case UInt8(ascii: "L"):
+                guard size <= 1024 * 1024 else {
+                    throw ArchiveError.corrupt("TAR long-name entry too large")
+                }
                 try handle.seek(toOffset: UInt64(dataOffset))
                 let data = handle.readData(ofLength: Int(size))
                 pendingLongName = String(data: data, encoding: .utf8)?
                     .trimmingCharacters(in: CharacterSet(charactersIn: "\0"))
             case UInt8(ascii: "x"), UInt8(ascii: "g"):
+                guard size <= 1024 * 1024 else {
+                    throw ArchiveError.corrupt("TAR pax header too large")
+                }
                 try handle.seek(toOffset: UInt64(dataOffset))
                 let data = handle.readData(ofLength: Int(size))
                 if typeFlag == UInt8(ascii: "x") { pendingPaxPath = paxPath(data) }
@@ -51,7 +62,9 @@ enum TarEngine {
             default:
                 break // symlinks/hardlinks/devices skipped, never created
             }
-            offset = dataOffset + ((size + 511) / 512) * 512
+            let padded = ArchiveEngine.saturatingAdd(size, 511) / 512 * 512
+            offset = ArchiveEngine.saturatingAdd(dataOffset, padded)
+            if offset <= dataOffset, size > 0 { break } // no-progress guard
         }
         return entries
     }
@@ -67,7 +80,7 @@ enum TarEngine {
                         control: ExtractControl,
                         progress: @escaping ArchiveEngine.Progress) throws -> Int {
         let entries = try scan(archive).filter { selected == nil || selected!.contains($0.name) }
-        let total = max(1, entries.reduce(0) { $0 + $1.size })
+        let total = max(1, ArchiveEngine.saturatingSum(entries.map { $0.size }))
         var done: Int64 = 0
         var count = 0
         let handle = try FileHandle(forReadingFrom: archive)
@@ -75,7 +88,7 @@ enum TarEngine {
         for entry in entries {
             try control.check()
             progress(Double(done) / Double(total), "TAR · \(entry.name)")
-            done += entry.size
+            done = ArchiveEngine.saturatingAdd(done, entry.size)
             guard let target = ArchiveEngine.safeDestination(entryPath: entry.name,
                                                              in: destination) else { continue }
             if entry.isDirectory {
@@ -110,8 +123,12 @@ enum TarEngine {
 
     private static func parseSize(_ header: Data) -> Int64 {
         if header[124] & 0x80 != 0 {
+            // Base-256 size: cap the shift so bogus bytes can't overflow.
             var value: Int64 = Int64(header[124] & 0x7F)
-            for i in 125..<136 { value = (value << 8) | Int64(header[i]) }
+            for i in 125..<136 {
+                if value > (Int64.max >> 8) { return Int64.max }
+                value = (value << 8) | Int64(header[i])
+            }
             return value
         }
         let text = String(data: header.subdata(in: 124..<136), encoding: .ascii) ?? ""
@@ -263,8 +280,8 @@ enum IsoEngine {
     static func list(_ archive: URL) throws -> [ArchiveEntry] {
         try collect(archive, control: ExtractControl()).map { file in
             ArchiveEntry(path: file.path,
-                         size: file.extents.reduce(0) { $0 + $1.size },
-                         compressedSize: file.extents.reduce(0) { $0 + $1.size },
+                         size: ArchiveEngine.saturatingSum(file.extents.map { $0.size }),
+                         compressedSize: ArchiveEngine.saturatingSum(file.extents.map { $0.size }),
                          isDirectory: false, encrypted: false, crc32: 0)
         }
     }
@@ -274,7 +291,8 @@ enum IsoEngine {
                         progress: @escaping ArchiveEngine.Progress) throws -> Int {
         let files = try collect(archive, control: control)
             .filter { selected == nil || selected!.contains($0.path) }
-        let total = max(1, files.reduce(0) { $0 + $1.extents.reduce(0) { $0 + $1.size } })
+        let total = max(1, ArchiveEngine.saturatingSum(
+            files.flatMap { $0.extents.map { $0.size } }))
         var copied: Int64 = 0
         let handle = try FileHandle(forReadingFrom: archive)
         defer { try? handle.close() }
@@ -300,7 +318,7 @@ enum IsoEngine {
                     }
                     try out.write(contentsOf: chunk)
                     remaining -= Int64(chunk.count)
-                    copied += Int64(chunk.count)
+                    copied = ArchiveEngine.saturatingAdd(copied, Int64(chunk.count))
                 }
             }
             try? out.close()
@@ -312,7 +330,8 @@ enum IsoEngine {
     private static func walk(handle: FileHandle, record: DirRecord, prefix: String,
                              isJoliet: Bool, depth: Int, control: ExtractControl,
                              onFile: (String, [(extent: Int64, size: Int64)]) -> Void) throws {
-        guard depth < 32 else { return }
+        guard depth < 32, record.extent >= 0, record.size >= 0,
+              record.size <= 64 * 1024 * 1024 else { return }
         try control.check()
         try handle.seek(toOffset: UInt64(record.extent * sectorSize))
         let data = handle.readData(ofLength: Int(record.size))

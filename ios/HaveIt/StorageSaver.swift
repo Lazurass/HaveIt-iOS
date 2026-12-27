@@ -24,7 +24,8 @@ enum StorageSaver {
                                          progress: @escaping ArchiveEngine.Progress) throws -> Int {
         var entries = try ZipEngine.entries(archive)
             .sorted { $0.localHeaderOffset < $1.localHeaderOffset }
-        let totalUncompressed = max(1, entries.reduce(0) { $0 + $1.uncompressedSize })
+        let totalUncompressed = max(1, ArchiveEngine.saturatingSum(
+            entries.map { $0.uncompressedSize }))
         var extractedBytes: Int64 = 0
         var fileCount = 0
         let batchThreshold = max(Int64(8 * 1024 * 1024),
@@ -55,7 +56,8 @@ enum StorageSaver {
                         fileCount += 1
                     }
                 }
-                extractedBytes += entry.uncompressedSize
+                extractedBytes = ArchiveEngine.saturatingAdd(
+                    extractedBytes, entry.uncompressedSize)
                 index += 1
                 let boundary = index < entries.count
                     ? entries[index].localHeaderOffset
@@ -68,7 +70,7 @@ enum StorageSaver {
             let boundary = index < entries.count
                 ? entries[index].localHeaderOffset : fileSize
             let shift = boundary - frontier
-            if shift > 0 {
+            if shift > 0, shift <= fileSize, frontier >= 0 {
                 try shiftFileLeft(archive, from: boundary, to: frontier, control: control)
                 let handle = try FileHandle(forWritingTo: archive)
                 try handle.truncate(atOffset: UInt64(fileSize - shift))

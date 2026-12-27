@@ -3,7 +3,8 @@ import SwiftUI
 
 enum AppDirs {
     static var documents: URL {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
     }
     static var inbox: URL {
         let dir = documents.appendingPathComponent("Inbox", isDirectory: true)
@@ -38,7 +39,9 @@ enum AppDirs {
                 ext.isEmpty ? "\(base)-\(counter)" : "\(base)-\(counter).\(ext)")
             counter += 1
         }
+        HaveLog.breadcrumb("import \(url.lastPathComponent) size=\(ArchiveEngine.fileSize(url))")
         try FileManager.default.copyItem(at: url, to: dest)
+        HaveLog.log("imported \(dest.lastPathComponent)")
         return dest
     }
 }
@@ -107,7 +110,12 @@ final class JobState: ObservableObject {
         errorMessage = nil
     }
     func update(fraction: Double?, label: String) {
-        self.fraction = fraction
+        // Clamp: ProgressView/Int() trap on NaN/inf/out-of-range fractions.
+        if let fraction, fraction.isFinite {
+            self.fraction = min(1, max(0, fraction))
+        } else {
+            self.fraction = nil
+        }
         self.label = label
     }
     func finish(message: String) {
@@ -143,7 +151,7 @@ struct ProgressSheet: View {
                     ProgressView().tint(accent)
                 }
                 if let fraction = job.fraction {
-                    Text("\(Int(fraction * 100))%")
+                    Text("\(Int(min(1, max(0, fraction.isFinite ? fraction : 0)) * 100))%")
                         .font(.title3.weight(.black))
                         .foregroundStyle(accent)
                 }

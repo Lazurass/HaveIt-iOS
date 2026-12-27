@@ -115,5 +115,85 @@ do {
         .hasPrefix("pack me"))
 } catch { check("pack (\(error))", false) }
 
+
+// Crash regressions (v0.2): malformed archives must error, never trap.
+func expectCorrupt(_ name: String, _ file: String) {
+    do {
+        _ = try ZipEngine.extract(dir.appendingPathComponent(file), selected: nil,
+                                  into: work.appendingPathComponent(name),
+                                  password: nil, control: ExtractControl()) { _, _ in }
+        check("\(name) rejected", false)
+    } catch {
+        check("\(name) rejected (\(error.localizedDescription))", true)
+    }
+}
+expectCorrupt("truncated", "truncated.zip")
+expectCorrupt("bogus", "bogus.zip")
+expectCorrupt("evil64", "evil64.zip")
+
+do {
+    let dest = work.appendingPathComponent("zip64-out")
+    _ = try ZipEngine.extract(dir.appendingPathComponent("zip64.zip"),
+                              selected: nil, into: dest, password: nil,
+                              control: ExtractControl()) { _, _ in }
+    check("zip64 content", read(dest.appendingPathComponent("z64.txt"))
+        .hasPrefix("zip64 hello"))
+} catch { check("zip64 (\(error))", false) }
+
+do {
+    let dest = work.appendingPathComponent("descriptor-out")
+    _ = try ZipEngine.extract(dir.appendingPathComponent("descriptor.zip"),
+                              selected: nil, into: dest, password: nil,
+                              control: ExtractControl()) { _, _ in }
+    check("data-descriptor content",
+          read(dest.appendingPathComponent("streamed.txt"))
+            .hasPrefix("descriptor hello"))
+} catch { check("data-descriptor (\(error))", false) }
+
+do {
+    let entries = try ZipEngine.entries(dir.appendingPathComponent("duplicates.zip"))
+    check("duplicate names listed", entries.count == 2)
+    let listed = try ArchiveEngine.list(
+        dir.appendingPathComponent("duplicates.zip"), password: nil).entries
+    check("duplicate rows unique ids", Set(listed.map { $0.id }).count == 2)
+} catch { check("duplicates (\(error))", false) }
+
+do {
+    let dest = work.appendingPathComponent("nested-out")
+    _ = try ZipEngine.extract(dir.appendingPathComponent("nested.zip"),
+                              selected: nil, into: dest, password: nil,
+                              control: ExtractControl()) { _, _ in }
+    let innerDest = work.appendingPathComponent("nested-inner-out")
+    _ = try ZipEngine.extract(dest.appendingPathComponent("inner.zip"),
+                              selected: nil, into: innerDest, password: nil,
+                              control: ExtractControl()) { _, _ in }
+    check("nested zip content",
+          read(innerDest.appendingPathComponent("inner.txt")) == "deep hello")
+} catch { check("nested (\(error))", false) }
+
+do {
+    let dest = work.appendingPathComponent("bigentry-out")
+    _ = try ZipEngine.extract(dir.appendingPathComponent("bigentry.zip"),
+                              selected: nil, into: dest, password: nil,
+                              control: ExtractControl()) { _, _ in }
+    check("big entry size",
+          ArchiveEngine.fileSize(dest.appendingPathComponent("big.txt"))
+            == Int64("haveit big entry\n".count * 300_000))
+} catch { check("big entry (\(error))", false) }
+
+do {
+    let dest = work.appendingPathComponent("sfx-out")
+    let count = try ZipEngine.extract(dir.appendingPathComponent("sfx.zip"),
+                                      selected: nil, into: dest, password: nil,
+                                      control: ExtractControl()) { _, _ in }
+    check("sfx prefixed zip", count == 3
+          && read(dest.appendingPathComponent("hello.txt")).hasPrefix("hello haveit"))
+} catch { check("sfx (\(error))", false) }
+
+// Crash log plumbing: breadcrumb lands in the log file.
+HaveLog.breadcrumb("selftest breadcrumb")
+Thread.sleep(forTimeInterval: 0.3)
+check("crash log written", HaveLog.readLog().contains("selftest breadcrumb"))
+
 print(failures == 0 ? "ALL SELF-TESTS PASSED" : "\(failures) SELF-TEST(S) FAILED")
 exit(failures == 0 ? 0 : 1)

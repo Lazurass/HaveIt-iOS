@@ -16,6 +16,8 @@ struct ContentView: View {
     @Binding var incomingArchive: URL?
     @State private var tab: HaveTab = .home
     @State private var openedArchive: URL?
+    @State private var showingCrashAlert = false
+    @AppStorage("haveitShowLogs") private var showLogsFlag = false
     @Environment(\.haveAccent) private var accent
 
     var body: some View {
@@ -44,6 +46,18 @@ struct ContentView: View {
             NavigationStack {
                 ArchiveDetailView(archive: url)
             }
+        }
+        .onAppear {
+            if HaveLog.crashPending { showingCrashAlert = true }
+        }
+        .alert("HaveIt crashed last time", isPresented: $showingCrashAlert) {
+            Button("View crash logs") {
+                showLogsFlag = true
+                tab = .settings
+            }
+            Button("Later", role: .cancel) {}
+        } message: {
+            Text("The crash was saved to Settings → Crash Logs (and Files → HaveIt → HaveIt-log.txt). Send it to Lazurass so it gets fixed.")
         }
         .onChange(of: incomingArchive) { _, newValue in
             if let newValue {
@@ -184,10 +198,16 @@ struct HomeView: View {
             switch result {
             case .success(let urls):
                 guard let url = urls.first else { return }
-                do {
-                    openedArchive = try AppDirs.importToInbox(url)
-                } catch {
-                    errorMessage = error.localizedDescription
+                // Copy off the main thread (big archive inline = freeze/watchdog).
+                Task.detached(priority: .userInitiated) {
+                    do {
+                        let imported = try AppDirs.importToInbox(url)
+                        await MainActor.run { openedArchive = imported }
+                    } catch {
+                        await MainActor.run {
+                            errorMessage = error.localizedDescription
+                        }
+                    }
                 }
             case .failure(let error):
                 errorMessage = error.localizedDescription
@@ -378,6 +398,8 @@ struct SettingsView: View {
     @AppStorage("haveitDeleteAfter") private var deleteAfter = false
     @AppStorage("haveitBombWarning") private var bombWarning = true
     @AppStorage("haveitStorageSaverDefault") private var storageSaverDefault = false
+    @AppStorage("haveitShowLogs") private var showLogsFlag = false
+    @State private var showingLogs = false
     @Environment(\.haveAccent) private var accent
 
     private let formats: [(String, String, Bool)] = [
@@ -444,7 +466,7 @@ struct SettingsView: View {
                             Text(format.0)
                                 .font(.subheadline.weight(.black))
                                 .foregroundStyle(format.2 ? Color.primary : Color.secondary)
-                            Text(format.2 ? format.1 : "not in v0.1")
+                            Text(format.2 ? format.1 : "not in v0.2")
                                 .font(.caption2).foregroundStyle(.secondary)
                         }
                         .frame(maxWidth: .infinity)
@@ -479,9 +501,43 @@ struct SettingsView: View {
                     .haveCard()
                 }
                 .buttonStyle(.plain)
-                settingRow("Version", "HaveIt v0.1") { EmptyView() }
+                sectionTitle("CRASH LOGS")
+                Button {
+                    showingLogs = true
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "doc.text.magnifyingglass")
+                            .font(.headline)
+                            .frame(width: 46, height: 46)
+                            .background(accent, in: RoundedRectangle(
+                                cornerRadius: 13, style: .continuous))
+                            .foregroundStyle(.black)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Crash Logs").font(.subheadline.weight(.semibold))
+                            Text(HaveLog.crashPending
+                                 ? "A crash was recorded — tap to view/share"
+                                 : "Files → HaveIt → HaveIt-log.txt")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                    }
+                    .padding(13)
+                    .haveCard()
+                }
+                .buttonStyle(.plain)
+                settingRow("Version", "HaveIt v0.2") { EmptyView() }
             }
             .padding(.bottom, 8)
+        }
+        .onAppear {
+            if showLogsFlag {
+                showLogsFlag = false
+                showingLogs = true
+            }
+        }
+        .sheet(isPresented: $showingLogs) {
+            NavigationStack { LogsView() }
         }
     }
 
@@ -517,5 +573,59 @@ struct SettingsView: View {
                 .labelsHidden()
                 .tint(accent)
         }
+    }
+}
+
+
+// MARK: - Crash Logs
+
+struct LogsView: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var logText = ""
+    @State private var confirmClear = false
+
+    var body: some View {
+        ScrollView {
+            Text(logText.isEmpty ? "No log yet." : logText)
+                .font(.system(.caption, design: .monospaced))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(16)
+                .textSelection(.enabled)
+        }
+        .navigationTitle("Crash Logs")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button("Done") { dismiss() }
+            }
+            ToolbarItemGroup(placement: .confirmationAction) {
+                ShareLink(item: HaveLog.logURL) {
+                    Image(systemName: "square.and.arrow.up")
+                }
+                .accessibilityLabel("Share log file")
+                Button(role: .destructive) {
+                    confirmClear = true
+                } label: {
+                    Image(systemName: "trash")
+                }
+                .accessibilityLabel("Clear logs")
+            }
+        }
+        .alert("Clear logs?", isPresented: $confirmClear) {
+            Button("Clear", role: .destructive) {
+                HaveLog.clear()
+                reload()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Deletes HaveIt-log.txt and the crash marker.")
+        }
+        .onAppear(perform: reload)
+    }
+
+    private func reload() {
+        // Viewing the logs acknowledges the crash marker.
+        logText = HaveLog.readLog()
+        HaveLog.clearCrashMarker()
     }
 }

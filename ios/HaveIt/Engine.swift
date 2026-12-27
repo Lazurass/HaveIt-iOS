@@ -51,13 +51,16 @@ final class ExtractControl {
 }
 
 struct ArchiveEntry: Identifiable, Hashable {
+    // Unique per listing row: archives can contain duplicate paths, and
+    // duplicate Identifiable ids crash/misbehave in SwiftUI lists.
+    var uid = UUID()
     var path: String
     var size: Int64
     var compressedSize: Int64
     var isDirectory: Bool
     var encrypted: Bool
     var crc32: UInt32
-    var id: String { path }
+    var id: UUID { uid }
     var name: String { (path as NSString).lastPathComponent }
 }
 
@@ -97,12 +100,15 @@ struct ZipCrypto {
         key2 = CRC32.updateRaw(key2, byte: UInt8((key1 >> 24) & 0xFF))
     }
     mutating func decrypt(_ data: Data) -> Data {
-        var out = Data(count: data.count)
-        for i in 0..<data.count {
+        // Iterate bytes, never subscript: Data slices have non-zero
+        // startIndex and data[i] traps on them.
+        var out = Data()
+        out.reserveCapacity(data.count)
+        for byte in data {
             let temp = key2 | 2
-            let plain = data[i] ^ UInt8(((temp &* (temp ^ 1)) >> 8) & 0xFF)
+            let plain = byte ^ UInt8(((temp &* (temp ^ 1)) >> 8) & 0xFF)
             updateKeys(plain)
-            out[i] = plain
+            out.append(plain)
         }
         return out
     }
@@ -110,6 +116,17 @@ struct ZipCrypto {
 
 enum ArchiveEngine {
     typealias Progress = (_ fraction: Double?, _ label: String) -> Void
+
+    /// Overflow-proof addition for untrusted archive sizes: bogus headers
+    /// must saturate, never trap (beta-6 crash class).
+    static func saturatingAdd(_ a: Int64, _ b: Int64) -> Int64 {
+        let (result, overflow) = a.addingReportingOverflow(b)
+        if overflow { return b >= 0 ? Int64.max : Int64.min }
+        return result
+    }
+    static func saturatingSum(_ values: some Sequence<Int64>) -> Int64 {
+        values.reduce(0) { saturatingAdd($0, $1) }
+    }
 
     static func detectFormat(_ archive: URL) throws -> ArchiveFormat {
         let name = archive.lastPathComponent.lowercased()
@@ -141,18 +158,19 @@ enum ArchiveEngine {
         case "txz": return .tarXz
         case "iso": return .iso
         case "bz2", "tbz2":
-            throw ArchiveError.unsupported("BZIP2 isn't supported in v0.1 yet. Supported: ZIP, 7Z, RAR, TAR, GZ, TAR.GZ, XZ, TAR.XZ, ISO + zip-family (IPA/APK/EPUB/DOCX).")
+            throw ArchiveError.unsupported("BZIP2 isn't supported in v0.2 yet. Supported: ZIP, 7Z, RAR, TAR, GZ, TAR.GZ, XZ, TAR.XZ, ISO + zip-family (IPA/APK/EPUB/DOCX).")
         case "zst", "tzst":
-            throw ArchiveError.unsupported("Zstandard isn't supported in v0.1 yet. Supported: ZIP, 7Z, RAR, TAR, GZ, TAR.GZ, XZ, TAR.XZ, ISO + zip-family (IPA/APK/EPUB/DOCX).")
+            throw ArchiveError.unsupported("Zstandard isn't supported in v0.2 yet. Supported: ZIP, 7Z, RAR, TAR, GZ, TAR.GZ, XZ, TAR.XZ, ISO + zip-family (IPA/APK/EPUB/DOCX).")
         case "cab":
-            throw ArchiveError.unsupported("CAB isn't supported in v0.1 yet. Supported: ZIP, 7Z, RAR, TAR, GZ, TAR.GZ, XZ, TAR.XZ, ISO + zip-family (IPA/APK/EPUB/DOCX).")
+            throw ArchiveError.unsupported("CAB isn't supported in v0.2 yet. Supported: ZIP, 7Z, RAR, TAR, GZ, TAR.GZ, XZ, TAR.XZ, ISO + zip-family (IPA/APK/EPUB/DOCX).")
         default:
-            throw ArchiveError.unsupported("That file type can't be extracted in v0.1. Supported: ZIP, 7Z, RAR, TAR, GZ, TAR.GZ, XZ, TAR.XZ, ISO + zip-family (IPA/APK/EPUB/DOCX).")
+            throw ArchiveError.unsupported("That file type can't be extracted in v0.2. Supported: ZIP, 7Z, RAR, TAR, GZ, TAR.GZ, XZ, TAR.XZ, ISO + zip-family (IPA/APK/EPUB/DOCX).")
         }
     }
 
     static func list(_ archive: URL, password: String?) throws -> (format: ArchiveFormat, entries: [ArchiveEntry]) {
         let format = try detectFormat(archive)
+        HaveLog.breadcrumb("list \(archive.lastPathComponent) format=\(format.rawValue) size=\(fileSize(archive))")
         switch format {
         case .zip: return (format, try ZipEngine.entries(archive).map { $0.archiveEntry })
         case .tar: return (format, try TarEngine.list(archive))
@@ -179,6 +197,7 @@ enum ArchiveEngine {
                         password: String?, control: ExtractControl,
                         progress: @escaping Progress) throws -> Int {
         let format = try detectFormat(archive)
+        HaveLog.breadcrumb("extract \(archive.lastPathComponent) format=\(format.rawValue) size=\(fileSize(archive)) selected=\(selected?.count.description ?? "all") -> \(destination.lastPathComponent)")
         try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
         switch format {
         case .zip:
@@ -278,6 +297,9 @@ enum ArchiveEngine {
     }
 
     static func readBytes(_ url: URL, offset: UInt64, count: Int) throws -> Data {
+        guard count >= 0, count <= 256 * 1024 * 1024 else {
+            throw ArchiveError.corrupt("unreasonable read size \(count)")
+        }
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         try handle.seek(toOffset: offset)
@@ -285,7 +307,7 @@ enum ArchiveEngine {
     }
 
     static func fileSize(_ url: URL) -> Int64 {
-        Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        Int64(clamping: (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
     }
 
     static func freeSpace() -> Int64 {
@@ -298,6 +320,7 @@ enum ArchiveEngine {
                            control: ExtractControl,
                            transform: ((Data) -> Data)? = nil,
                            onChunk: (Int64) -> Void = { _ in }) throws -> UInt32 {
+        guard length >= 0 else { throw ArchiveError.corrupt("negative entry size") }
         try FileManager.default.createDirectory(
             at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
         FileManager.default.createFile(atPath: destination.path, contents: Data())
@@ -325,6 +348,9 @@ enum ArchiveEngine {
                               expectedSize: Int64, to target: URL,
                               control: ExtractControl,
                               transform: ((Data) -> Data)? = nil) throws -> UInt32 {
+        guard compressedLength >= 0 else {
+            throw ArchiveError.corrupt("negative compressed size")
+        }
         try FileManager.default.createDirectory(
             at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
         FileManager.default.createFile(atPath: target.path, contents: Data())
@@ -336,6 +362,11 @@ enum ArchiveEngine {
         let filter = try OutputFilter(.decompress, using: .zlib) { data in
             guard let data, !data.isEmpty else { return }
             do {
+                // Zip-bomb / runaway guard: never write far past the
+                // declared size, and never past free space (jetsam/disk).
+                if expectedSize > 0, written + Int64(data.count) > expectedSize {
+                    throw ArchiveError.corrupt("entry expands past declared size")
+                }
                 crc = CRC32.update(crc, data: data)
                 try out.write(contentsOf: data)
                 written += Int64(data.count)
@@ -361,19 +392,26 @@ enum ArchiveEngine {
 }
 
 extension Data {
+    // Slice-safe little-endian reads: Data slices (subdata/suffix) have a
+    // non-zero startIndex, so self[offset] traps — index from startIndex
+    // and bounds-check every read. Malformed archives return 0, not crash.
+    private func byte(_ offset: Int) -> UInt8 {
+        guard offset >= 0, offset < count else { return 0 }
+        return self[startIndex + offset]
+    }
     func u16le(_ offset: Int) -> UInt16 {
-        guard offset + 2 <= count else { return 0 }
-        return UInt16(self[offset]) | (UInt16(self[offset + 1]) << 8)
+        guard offset >= 0, offset + 2 <= count else { return 0 }
+        return UInt16(byte(offset)) | (UInt16(byte(offset + 1)) << 8)
     }
     func u32le(_ offset: Int) -> UInt32 {
-        guard offset + 4 <= count else { return 0 }
-        return UInt32(self[offset]) | (UInt32(self[offset + 1]) << 8)
-            | (UInt32(self[offset + 2]) << 16) | (UInt32(self[offset + 3]) << 24)
+        guard offset >= 0, offset + 4 <= count else { return 0 }
+        return UInt32(byte(offset)) | (UInt32(byte(offset + 1)) << 8)
+            | (UInt32(byte(offset + 2)) << 16) | (UInt32(byte(offset + 3)) << 24)
     }
     func u64le(_ offset: Int) -> UInt64 {
-        guard offset + 8 <= count else { return 0 }
+        guard offset >= 0, offset + 8 <= count else { return 0 }
         var value: UInt64 = 0
-        for i in 0..<8 { value |= UInt64(self[offset + i]) << (8 * i) }
+        for i in 0..<8 { value |= UInt64(byte(offset + i)) << (8 * i) }
         return value
     }
 }

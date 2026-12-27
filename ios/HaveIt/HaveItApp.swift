@@ -2,6 +2,8 @@ import SwiftUI
 
 @main
 struct HaveItApp: App {
+    init() { HaveLog.install() }
+
     @AppStorage("haveitAppColor") private var appColorRaw = AppColor.green.rawValue
     @AppStorage("haveitAppearance") private var appearanceRaw = Appearance.liquidGlass.rawValue
     @StateObject private var recents = RecentStore()
@@ -18,8 +20,12 @@ struct HaveItApp: App {
                 .preferredColorScheme(
                     (Appearance(rawValue: appearanceRaw) ?? .liquidGlass).colorScheme)
                 .onOpenURL { url in
-                    if let imported = try? AppDirs.importToInbox(url) {
-                        incomingArchive = imported
+                    // Copy off the main thread: a big archive copied inline
+                    // freezes the UI and trips the watchdog (looks like a crash).
+                    Task.detached(priority: .userInitiated) {
+                        if let imported = try? AppDirs.importToInbox(url) {
+                            await MainActor.run { incomingArchive = imported }
+                        }
                     }
                 }
         }

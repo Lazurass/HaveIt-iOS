@@ -9,6 +9,7 @@ python3 tools/selftest/make_test_archives.py /tmp/haveit-test
 # Hand list checked against the tree: every pure-Swift engine file the
 # self-test needs, plus stubs for the SPM-backed RAR/7z engines.
 SELFTEST_SOURCES=(
+  ios/HaveIt/Log.swift
   ios/HaveIt/Engine.swift
   ios/HaveIt/ZipEngine.swift
   ios/HaveIt/TarGzipIso.swift

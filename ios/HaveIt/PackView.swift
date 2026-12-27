@@ -102,7 +102,7 @@ struct PackView: View {
                                 SecureField("Optional", text: $password)
                                     .multilineTextAlignment(.trailing)
                             } else {
-                                Text("7Z only in v0.1")
+                                Text("7Z only in v0.2")
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                         }
