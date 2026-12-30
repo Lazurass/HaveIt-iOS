@@ -430,7 +430,7 @@ do {
     check("pack tar.gz round-trip", read(dest.appendingPathComponent("pack-tgz.txt")).hasPrefix("tgz pack"))
     // split -> join integration
     let parts = try PackEngine.pack(picked: [src], name: "splitpack", format: .zip,
-        password: nil, splitSize: 200, into: work, control: ExtractControl()) { _, _ in }
+        password: nil, splitSize: 64, into: work, control: ExtractControl()) { _, _ in }
     check("pack split parts", parts.count >= 2)
     let joined = try JoinParts.join(parts: parts, into: work, control: ExtractControl()) { _, _ in }
     let dest2 = work.appendingPathComponent("split-join-out")
