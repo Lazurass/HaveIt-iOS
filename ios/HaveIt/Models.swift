@@ -1,5 +1,35 @@
 import Foundation
 import SwiftUI
+import UniformTypeIdentifiers
+
+/// Picker types: zip/archive first, then data/item fallbacks so NO file
+/// is ever greyed out in Files/iCloud/Downloads (v0.5 pick fix).
+var havePickerTypes: [UTType] {
+    var types: [UTType] = [.zip, .archive, .data, .item]
+    if let custom = UTType("com.lazurass.haveit.archive") { types.append(custom) }
+    return types
+}
+
+/// Holds security-scoped access for large archives opened in place
+/// (no multi-GB Inbox copy). Balanced acquire/release by path.
+enum ScopedAccess {
+    private static let lock = NSLock()
+    private static var held: [String: (url: URL, count: Int)] = [:]
+    static func acquire(_ url: URL) {
+        lock.lock(); defer { lock.unlock() }
+        if var entry = held[url.path] { entry.count += 1; held[url.path] = entry; return }
+        if url.startAccessingSecurityScopedResource() {
+            held[url.path] = (url, 1)
+        }
+    }
+    static func release(_ url: URL) {
+        lock.lock(); defer { lock.unlock() }
+        guard var entry = held[url.path] else { return }
+        entry.count -= 1
+        if entry.count <= 0 { entry.url.stopAccessingSecurityScopedResource(); held[url.path] = nil }
+        else { held[url.path] = entry }
+    }
+}
 
 enum AppDirs {
     static var documents: URL {
@@ -85,14 +115,54 @@ enum AppDirs {
     }
 }
 
+extension AppDirs {
+    /// Picked/opened archive: small files copy to Inbox as before; LARGE
+    /// files (>256 MB, e.g. a 6.45 GB game.zip) open IN PLACE under
+    /// security-scoped access — copying them doubled storage and made
+    /// picking/extracting fail or crawl on a nearly-full phone.
+    static func preparePickedArchive(_ url: URL) throws -> URL {
+        if url.path.hasPrefix(inbox.path + "/") { return url }
+        ScopedAccess.acquire(url)
+        let size = ArchiveEngine.fileSize(url)
+        HaveLog.breadcrumb("picked \(url.lastPathComponent) size=\(size)")
+        guard FileManager.default.fileExists(atPath: url.path), size > 0 else {
+            ScopedAccess.release(url)
+            throw ArchiveError.io("That file couldn't be opened — it may still be downloading from iCloud, or it was moved. Wait for it to download in Files, then pick it again.")
+        }
+        if size > 256 * 1024 * 1024 {
+            HaveLog.log("opening large archive in place (no copy): \(url.lastPathComponent) size=\(size)")
+            return url
+        }
+        do {
+            let imported = try importToInbox(url)
+            ScopedAccess.release(url)
+            return imported
+        } catch {
+            ScopedAccess.release(url)
+            throw error
+        }
+    }
+}
+
 struct RecentArchive: Codable, Identifiable {
     var path: String
     var name: String
     var size: Int64
     var format: String
     var date: Date
+    var bookmark: Data? = nil
     var id: String { path }
-    var url: URL { URL(fileURLWithPath: path) }
+    var url: URL {
+        if let bookmark {
+            var stale = false
+            if let resolved = try? URL(resolvingBookmarkData: bookmark,
+                                       options: [.withoutUI], relativeTo: nil,
+                                       bookmarkDataIsStale: &stale) {
+                return resolved
+            }
+        }
+        return URL(fileURLWithPath: path)
+    }
 }
 
 @MainActor
@@ -114,7 +184,7 @@ final class RecentStore: ObservableObject {
     @discardableResult
     private func pruneMissing() -> Bool {
         let before = recents.count
-        recents = recents.filter { FileManager.default.fileExists(atPath: $0.path) }
+        recents = recents.filter { $0.bookmark != nil || FileManager.default.fileExists(atPath: $0.path) }
         return recents.count != before
     }
 
@@ -123,7 +193,8 @@ final class RecentStore: ObservableObject {
         recents.removeAll { $0.path == url.path }
         recents.insert(RecentArchive(path: url.path, name: url.lastPathComponent,
                                      size: ArchiveEngine.fileSize(url),
-                                     format: format, date: Date()), at: 0)
+                                     format: format, date: Date(),
+                                     bookmark: try? url.bookmarkData()), at: 0)
         recents = Array(recents.prefix(20))
         save()
     }

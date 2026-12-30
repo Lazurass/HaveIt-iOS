@@ -75,7 +75,7 @@ struct BatchView: View {
             }
         }
         .navigationBarHidden(true)
-        .fileImporter(isPresented: $picking, allowedContentTypes: [.item],
+        .fileImporter(isPresented: $picking, allowedContentTypes: havePickerTypes,
                       allowsMultipleSelection: true) { result in
             switch result {
             case .success(let urls):
@@ -164,7 +164,7 @@ struct JoinView: View {
             .padding(16)
         }
         .navigationBarHidden(true)
-        .fileImporter(isPresented: $picking, allowedContentTypes: [.item],
+        .fileImporter(isPresented: $picking, allowedContentTypes: havePickerTypes,
                       allowsMultipleSelection: true) { result in
             switch result {
             case .success(let urls):
@@ -284,7 +284,7 @@ struct ChecksumView: View {
             }
         }
         .navigationBarHidden(true)
-        .fileImporter(isPresented: $picking, allowedContentTypes: [.item],
+        .fileImporter(isPresented: $picking, allowedContentTypes: havePickerTypes,
                       allowsMultipleSelection: false) { result in
             switch result {
             case .success(let urls):

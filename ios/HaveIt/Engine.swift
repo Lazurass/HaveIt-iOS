@@ -150,9 +150,37 @@ enum CRC32 {
     static func updateRaw(_ crc: UInt32, byte: UInt8) -> UInt32 {
         table[Int((crc ^ UInt32(byte)) & 0xFF)] ^ (crc >> 8)
     }
+    private static let tables: [[UInt32]] = {
+        var all = [table]
+        for k in 1..<8 {
+            all.append((0..<256).map { i in
+                let c = all[k - 1][i]
+                return table[Int(c & 0xFF)] ^ (c >> 8)
+            })
+        }
+        return all
+    }()
     static func update(_ crc: UInt32, data: Data) -> UInt32 {
+        // Slicing-by-8: byte-at-a-time CRC over a multi-GB entry was a
+        // real extract bottleneck on device.
         var c = crc
-        for byte in data { c = updateRaw(c, byte: byte) }
+        data.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            var i = 0
+            while i + 8 <= bytes.count {
+                let v = c ^ (UInt32(bytes[i]) | (UInt32(bytes[i + 1]) << 8)
+                    | (UInt32(bytes[i + 2]) << 16) | (UInt32(bytes[i + 3]) << 24))
+                c = tables[7][Int(v & 0xFF)] ^ tables[6][Int((v >> 8) & 0xFF)]
+                    ^ tables[5][Int((v >> 16) & 0xFF)] ^ tables[4][Int(v >> 24)]
+                    ^ tables[3][Int(bytes[i + 4])] ^ tables[2][Int(bytes[i + 5])]
+                    ^ tables[1][Int(bytes[i + 6])] ^ tables[0][Int(bytes[i + 7])]
+                i += 8
+            }
+            while i < bytes.count {
+                c = updateRaw(c, byte: bytes[i])
+                i += 1
+            }
+        }
         return c
     }
     static func checksum(data: Data) -> UInt32 {
@@ -627,7 +655,8 @@ enum ArchiveEngine {
                               expectedSize: Int64, to target: URL,
                               control: ExtractControl,
                               transform: ((Data) throws -> Data)? = nil,
-                              discard: Bool = false) throws -> UInt32 {
+                              discard: Bool = false,
+                              onChunk: (Int64) -> Void = { _ in }) throws -> UInt32 {
         guard compressedLength >= 0 else {
             throw ArchiveError.corrupt("negative compressed size")
         }
@@ -688,6 +717,7 @@ enum ArchiveEngine {
                 let chunk = try transform?(raw) ?? raw
                 try filter.write(chunk)
                 remaining -= inputCount
+                onChunk(inputCount)
             }
             try filter.finalize()
             if let writeError { throw writeError }

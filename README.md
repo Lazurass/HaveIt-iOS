@@ -77,6 +77,12 @@ instead of pretending.
   on iOS 26+, frosted fallback below that. App color and appearance
   options in Settings.
 
+## What's new in v0.5
+
+- Picking fixed: ZIP/archive types + data fallback, nothing greyed out
+- Large archives (6+ GB ZIP64) open in place — no multi-GB copy first, streaming extract with live per-file progress
+- Extract taps always show progress or a clear error; version row reads the real bundle version
+
 ## What's new in v0.4
 
 UI error-handling pass, no new formats:

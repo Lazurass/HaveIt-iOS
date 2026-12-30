@@ -25,7 +25,7 @@ struct HaveItApp: App {
                     // freezes the UI and trips the watchdog (looks like a crash).
                     Task.detached(priority: .userInitiated) {
                         do {
-                            let imported = try AppDirs.importToInbox(url)
+                            let imported = try AppDirs.preparePickedArchive(url)
                             await MainActor.run { incomingArchive = imported }
                         } catch {
                             HaveLog.log("open-in import FAILED \(url.lastPathComponent): \(error.localizedDescription)")

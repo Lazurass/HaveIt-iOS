@@ -244,7 +244,7 @@ enum BatchExtract {
             progress(base, "Batch \(index + 1)/\(archives.count) · \(picked.lastPathComponent)")
             let archive: URL
             do {
-                archive = try AppDirs.importToInbox(picked)
+                archive = try AppDirs.preparePickedArchive(picked)
             } catch {
                 failed += 1
                 lines.append("✗ \(picked.lastPathComponent) — couldn't import: \(ArchiveError.humanMessage(for: error))")

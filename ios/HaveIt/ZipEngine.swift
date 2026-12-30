@@ -289,17 +289,30 @@ enum ZipEngine {
             try control.check()
             progress(Double(done) / Double(total), "ZIP · \(entry.name)")
             HaveLog.breadcrumb("zip extract entry \(entry.name) method=\(entry.method) compressed=\(entry.compressedSize) size=\(entry.uncompressedSize)")
-            done = ArchiveEngine.saturatingAdd(done, entry.compressedSize)
-            if entry.isSymlink { continue }
+            if entry.isSymlink {
+                done = ArchiveEngine.saturatingAdd(done, entry.compressedSize)
+                continue
+            }
             guard let target = ArchiveEngine.safeDestination(entryPath: entry.name,
                                                              in: destination) else { continue }
             if entry.isDirectory {
                 try FileManager.default.createDirectory(at: target,
                                                         withIntermediateDirectories: true)
+                done = ArchiveEngine.saturatingAdd(done, entry.compressedSize)
                 continue
             }
+            // Per-chunk progress inside a huge entry: without this the
+            // bar froze at the entry start for minutes on a multi-GB
+            // file and extract looked dead.
+            var entryDone: Int64 = 0
+            let entryBase = done
             try extractEntry(entry, handle: handle, to: target,
-                             password: password, control: control)
+                             password: password, control: control) { chunk in
+                entryDone = ArchiveEngine.saturatingAdd(entryDone, chunk)
+                progress(Double(ArchiveEngine.saturatingAdd(entryBase, entryDone))
+                         / Double(total), "ZIP · \(entry.name)")
+            }
+            done = ArchiveEngine.saturatingAdd(done, entry.compressedSize)
             fileCount += 1
         }
         progress(1, "Done")
@@ -308,10 +321,12 @@ enum ZipEngine {
 
     /// Extract one entry; verifies CRC-32 when the archive records one.
     static func extractEntry(_ entry: ZipEntry, handle: FileHandle, to target: URL,
-                             password: String?, control: ExtractControl) throws {
+                             password: String?, control: ExtractControl,
+                             onChunk: (Int64) -> Void = { _ in }) throws {
         do {
             try extractEntryInner(entry, handle: handle, to: target,
-                                  password: password, control: control)
+                                  password: password, control: control,
+                                  onChunk: onChunk)
         } catch {
             // Cancel/failure: remove the partial file, keep completed ones.
             try? FileManager.default.removeItem(at: target)
@@ -349,7 +364,8 @@ enum ZipEngine {
     private static func extractEntryInner(_ entry: ZipEntry, handle: FileHandle,
                                           to target: URL, password: String?,
                                           control: ExtractControl,
-                                          discard: Bool = false) throws {
+                                          discard: Bool = false,
+                                          onChunk: (Int64) -> Void = { _ in }) throws {
         let archiveSize = (try? handle.seekToEnd()) ?? 0
         guard entry.localHeaderOffset >= 0,
               UInt64(entry.localHeaderOffset) < archiveSize,
@@ -465,13 +481,13 @@ enum ZipEngine {
             crc = try ArchiveEngine.copyStream(from: handle, length: dataLength,
                                                to: target, control: control,
                                                transform: transform,
-                                               discard: discard)
+                                               discard: discard, onChunk: onChunk)
         case 8:
             crc = try ArchiveEngine.inflateStream(from: handle, compressedLength: dataLength,
                                                   expectedSize: entry.uncompressedSize,
                                                   to: target, control: control,
                                                   transform: transform,
-                                                  discard: discard)
+                                                  discard: discard, onChunk: onChunk)
         case 12:
             throw ArchiveError.unsupported(
                 "ZIP bzip2 compression method isn't supported yet — re-pack as 7Z/ZIP-deflate.")

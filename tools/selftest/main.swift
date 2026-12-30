@@ -481,5 +481,27 @@ do {
     check("convert tar.gz->zip", read(dest.appendingPathComponent("a.txt")).hasPrefix("tar hello"))
 } catch { check("convert zip (\(error))", false) }
 
+
+// v0.5: large ZIP64 entries stream with per-chunk progress; CRC vector.
+do {
+    check("crc32 known vector",
+          CRC32.checksum(data: Data("123456789".utf8)) == 0xCBF43926)
+    let dest = work.appendingPathComponent("bigzip64-out")
+    var progressCalls = 0
+    var lastFraction = 0.0
+    let count = try ArchiveEngine.extract(
+        dir.appendingPathComponent("bigzip64.zip"), selected: nil, into: dest,
+        password: nil, control: ExtractControl()) { fraction, _ in
+            progressCalls += 1
+            if let fraction { lastFraction = fraction }
+        }
+    check("big zip64 count", count == 2)
+    check("big zip64 stored size",
+          ArchiveEngine.fileSize(dest.appendingPathComponent("big-stored.bin")) == 12 * 1024 * 1024)
+    check("big zip64 deflate size",
+          ArchiveEngine.fileSize(dest.appendingPathComponent("big-deflate.bin")) == 12 * 1024 * 1024)
+    check("big zip64 per-chunk progress", progressCalls > 10 && lastFraction == 1)
+} catch { check("big zip64 (\(error))", false) }
+
 print(failures == 0 ? "ALL SELF-TESTS PASSED" : "\(failures) SELF-TEST(S) FAILED")
 exit(failures == 0 ? 0 : 1)

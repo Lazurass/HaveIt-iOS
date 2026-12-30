@@ -82,6 +82,8 @@ struct ArchiveDetailView: View {
             .padding(.vertical, 10)
         }
         .navigationBarHidden(true)
+        .onAppear { ScopedAccess.acquire(archive) }
+        .onDisappear { ScopedAccess.release(archive) }
         .task { await load() }
         .quickLookPreview($previewURL)
         .sheet(item: $nestedArchive) { url in
@@ -450,6 +452,15 @@ struct ArchiveDetailView: View {
 
     // MARK: Actions
 
+    /// A tap while a job runs must never be silent (v0.5: "won't
+    /// extract"): log it and re-show the running job sheet.
+    private func jobBusy(_ action: String) -> Bool {
+        guard job.running else { return false }
+        HaveLog.breadcrumb("\(action) tapped while job running: \(job.label)")
+        showingJob = true
+        return true
+    }
+
     /// Save the current password to Keychain. Call ONLY after it has
     /// actually worked (successful extract or payload verify) — listing
     /// an archive does not prove the password (ZIP entries list fine
@@ -598,7 +609,7 @@ struct ArchiveDetailView: View {
     }
 
     private func peek(_ entry: ArchiveEntry) {
-        guard !job.running else { return }
+        guard !jobBusy("peek") else { return }
         if isArchiveName(entry.name) {
             guard depth < 5 else {
                 alertMessage = "Nested archive limit reached (5 levels) — extract this one first."
@@ -639,7 +650,7 @@ struct ArchiveDetailView: View {
     }
 
     private func share(_ entry: ArchiveEntry) {
-        guard !job.running else { return }
+        guard !jobBusy("share") else { return }
         let url = archive
         let pass = password.isEmpty ? nil : password
         job.start("Preparing \(entry.name)…")
@@ -676,7 +687,8 @@ struct ArchiveDetailView: View {
     }
 
     private func performExtract(selected: Set<String>?, storageSaver: Bool) {
-        guard !job.running else { return }
+        guard !jobBusy("extract") else { return }
+        HaveLog.breadcrumb("extract tapped \(archive.lastPathComponent) selected=\(selected?.count.description ?? "all") storageSaver=\(storageSaver) total=\(totalSize) free=\(ArchiveEngine.freeSpace())")
         let url = archive
         let pass = password.isEmpty ? nil : password
         let destination = ArchiveEngine.dedupedFolder(
@@ -698,11 +710,23 @@ struct ArchiveDetailView: View {
         job.start("Extracting…")
         showingJob = true
         let control = job.control
-        let deleteAfterExtract = deleteAfter || (storageSaver && !isZip)
+        let archiveBytes = ArchiveEngine.fileSize(archive)
+        let externalLarge = !haveIsInInbox(archive) && archiveBytes > 256 * 1024 * 1024
+        // Delete-after on a large in-place archive: extracting in place
+        // and keeping the original beats copying 6+ GB just to delete
+        // the copy. Storage Saver still needs its own copy (checked).
+        let deleteAfterExtract = (deleteAfter && !externalLarge)
+            || (storageSaver && !isZip && !externalLarge)
         // Storage Saver / delete-after may only consume HaveIt's own
         // Inbox copy. An archive opened from Library (or a nested temp)
         // is imported to Inbox first; the original is never deleted.
         let needsInboxCopy = storageSaver || deleteAfterExtract
+        if storageSaver, externalLarge, archiveBytes > free {
+            job.start("Extracting…")
+            showingJob = true
+            job.fail(ArchiveError.io("Storage Saver needs to copy this \(byteString(archiveBytes)) archive first, but only \(byteString(free)) is free. Use Extract all instead — it reads the archive in place."))
+            return
+        }
         Task {
             do {
                 let (count, workURL) = try await Task.detached(priority: .userInitiated) { () throws -> (Int, URL) in
@@ -767,7 +791,7 @@ struct ArchiveDetailView: View {
     }
 
     private func runDoctor() {
-        guard !job.running else { return }
+        guard !jobBusy("doctor") else { return }
         let url = archive
         let pass = password.isEmpty ? nil : password
         job.start("Doctor scanning…")
@@ -791,7 +815,7 @@ struct ArchiveDetailView: View {
     }
 
     private func runRecover() {
-        guard !job.running else { return }
+        guard !jobBusy("recover") else { return }
         let url = archive
         let pass = password.isEmpty ? nil : password
         let destination = ArchiveEngine.dedupedFolder(
@@ -825,7 +849,7 @@ struct ArchiveDetailView: View {
     }
 
     private func runConvert(_ target: ConvertArchive.Target) {
-        guard !job.running else { return }
+        guard !jobBusy("convert") else { return }
         let url = archive
         let pass = password.isEmpty ? nil : password
         job.start("Converting to \(target.rawValue)…")
@@ -850,7 +874,7 @@ struct ArchiveDetailView: View {
     }
 
     private func runChecksum() {
-        guard !job.running else { return }
+        guard !jobBusy("checksum") else { return }
         let url = archive
         job.start("Hashing \(url.lastPathComponent)…")
         showingJob = true

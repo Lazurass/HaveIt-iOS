@@ -239,7 +239,7 @@ struct HomeView: View {
             .padding(.bottom, 8)
         }
         .fileImporter(isPresented: $pickingArchive,
-                      allowedContentTypes: [.item],
+                      allowedContentTypes: havePickerTypes,
                       allowsMultipleSelection: false) { result in
             switch result {
             case .success(let urls):
@@ -248,22 +248,24 @@ struct HomeView: View {
                 // Copy off the main thread (big archive inline = freeze/watchdog).
                 Task.detached(priority: .userInitiated) {
                     do {
-                        let imported = try AppDirs.importToInbox(url)
+                        let imported = try AppDirs.preparePickedArchive(url)
                         await MainActor.run {
                             importing = false
                             openedArchive = imported
                         }
                     } catch {
+                        HaveLog.log("pick FAILED \(url.lastPathComponent): \(error.localizedDescription)")
                         await MainActor.run {
                             importing = false
-                            errorMessage = error.localizedDescription
+                            errorMessage = ArchiveError.humanMessage(for: error)
                         }
                     }
                 }
             case .failure(let error):
                 // Cancelling the picker is not an error.
                 if !isPickerCancel(error) {
-                    errorMessage = error.localizedDescription
+                    HaveLog.log("picker FAILED: \(error.localizedDescription)")
+                    errorMessage = "Couldn't pick that file: \(ArchiveError.humanMessage(for: error))"
                 }
             }
         }
@@ -808,7 +810,7 @@ struct SettingsView: View {
 
     private var versionString: String {
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"]
-            as? String ?? "0.4"
+            as? String ?? "0.5"
         return "HaveIt v\(version)"
     }
 

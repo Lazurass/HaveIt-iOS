@@ -4,6 +4,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+echo "== v0.5 assertions (picker types + version keys) =="
+grep -q "havePickerTypes" ios/HaveIt/ContentView.swift
+grep -q "CFBundleShortVersionString" ios/project.yml
+grep -q 'MARKETING_VERSION: "0.5"' ios/project.yml
 echo "== Engine self-test =="
 TEST_DIR=$(mktemp -d /tmp/haveit-test.XXXXXX)
 python3 tools/selftest/make_test_archives.py "$TEST_DIR"
@@ -94,7 +98,10 @@ fi
 echo "== Package IPA =="
 APP=$(find DerivedData -name "HaveIt.app" -type d | sort | head -1)
 echo "app: $APP"
-/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist" || true
+VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist")
+BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Info.plist")
+echo "app version: $VERSION (build $BUILD)"
+test "$VERSION" = "0.5" && test "$BUILD" = "5"
 test -n "$APP"
 rm -rf Payload HaveIt-unsigned.ipa
 mkdir -p Payload

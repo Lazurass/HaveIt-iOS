@@ -67,4 +67,5 @@ enum AppDirs {
     static var documents: URL { FileManager.default.temporaryDirectory }
     static var inbox: URL { documents }
     static func importToInbox(_ url: URL) throws -> URL { url }
+    static func preparePickedArchive(_ url: URL) throws -> URL { url }
 }

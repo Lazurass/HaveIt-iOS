@@ -237,3 +237,12 @@ _central = struct.pack("<IHHHHHHIIIHHHHHII", 0x02014B50, 20, 20, 0x0009, 0, _tim
 _end = struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, 1, 1, len(_central), len(_local) + len(_desc), 0)
 open(os.path.join(out, "enc-descriptor.zip"), "wb").write(_local + _desc + _central + _end)
 print("v0.4 fixtures done")
+
+# --- v0.5 large ZIP64: forced zip64 extras, big stored + deflate entries ---
+_big = (b"haveit-large-zip64-pattern!" * 500_000)[:12 * 1024 * 1024]
+with zipfile.ZipFile(os.path.join(out, "bigzip64.zip"), "w", allowZip64=True) as z:
+    _i = zipfile.ZipInfo("big-stored.bin"); _i.compress_type = zipfile.ZIP_STORED
+    with z.open(_i, "w", force_zip64=True) as fh: fh.write(_big)
+    _i = zipfile.ZipInfo("big-deflate.bin"); _i.compress_type = zipfile.ZIP_DEFLATED
+    with z.open(_i, "w", force_zip64=True) as fh: fh.write(_big)
+print("v0.5 fixtures done")
