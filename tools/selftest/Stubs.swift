@@ -6,6 +6,12 @@ import Foundation
 // stand-ins satisfy the references. The self-test never opens RAR/7z/XZ
 // archives; the real engines ship in the app target.
 enum RarEngine {
+    static func isMacMetadata(_ path: String) -> Bool {
+        let components = path.split(separator: "/")
+        if components.contains("__MACOSX") { return true }
+        return components.last?.hasPrefix("._") == true
+    }
+
     static func list(_ archive: URL, password: String?) throws -> [ArchiveEntry] {
         throw ArchiveError.unsupported("RAR not available in self-test")
     }
@@ -37,8 +43,9 @@ enum SevenZipEngine {
 }
 
 extension SevenZipEngine {
-    static func test(_ archive: URL, format: ArchiveFormat,
-                     password: String?) throws -> Bool {
+    static func test(_ archive: URL, format: ArchiveFormat, password: String?,
+                     control: ExtractControl = ExtractControl(),
+                     progress: @escaping ArchiveEngine.Progress = { _, _ in }) throws -> Bool {
         throw ArchiveError.unsupported("7Z/XZ not available in self-test")
     }
 
@@ -57,7 +64,7 @@ extension SevenZipEngine {
 // Doctor references AppDirs (Models.swift, SwiftUI) only for a documents
 // path used in path-safety checks; stub it for the swiftc self-test.
 enum AppDirs {
-    static var documents: URL {
-        FileManager.default.temporaryDirectory
-    }
+    static var documents: URL { FileManager.default.temporaryDirectory }
+    static var inbox: URL { documents }
+    static func importToInbox(_ url: URL) throws -> URL { url }
 }
