@@ -247,7 +247,7 @@ enum ZipEngine {
     private static func extractEntryInner(_ entry: ZipEntry, handle: FileHandle,
                                           to target: URL, password: String?,
                                           control: ExtractControl,
-                                          discard: Bool) throws {
+                                          discard: Bool = false) throws {
         let archiveSize = (try? handle.seekToEnd()) ?? 0
         guard entry.localHeaderOffset >= 0,
               UInt64(entry.localHeaderOffset) < archiveSize,
