@@ -1,5 +1,11 @@
 # HaveIt features (Lazura's list, 2026-12-27)
 
+Scope note: HaveIt opens the archive formats listed in the status
+sections below (ZIP family, 7Z, RAR, TAR + gz/bz2/xz, ISO, DEB, AR,
+single-stream GZ/BZ2/XZ, passwords where the format has them). It does
+not literally open every file type — CAB, ZST, DMG and MSI are
+unsupported and labelled as such in Settings.
+
 1. **Storage Saver (no link)** — local archive already on the phone must not
    need double storage to extract (archive + extracted). Like Gimme's
    stream-extract idea, but for a file already on device: extract
@@ -7,6 +13,10 @@
    the archive behind it as it goes, so peak storage stays close to the
    extracted size alone. No download link involved. (Lazura's words:
    "it extracts while cleaning the zip file behind that has been extracted".)
+   Clean-behind is ZIP-only; other formats extract then delete
+   HaveIt's imported copy. Only the Inbox copy is ever consumed — an
+   archive opened from Library is imported to Inbox first, the
+   original is never deleted.
 
 2. **Peek** — open any archive and browse inside like a folder; preview
    photos/videos/docs and share a single file out, without extracting
@@ -19,6 +29,9 @@
 4. **Doctor** — repair broken/corrupted archives: scan, rebuild the index,
    recover every still-readable file, report exactly what's dead; integrity
    test + checksums. (Lester's idea, Lazura locked it, then build.)
+   Payload note: Doctor streams and verifies the actual file payloads
+   (CRC/integrity) where the format allows, not just headers/index;
+   encrypted archives need the password for payload verification.
 
 5. **Nested archives** — archive inside an archive: Peek into it and
    extract from it without extracting the outer archive first.
@@ -58,3 +71,36 @@ DMG, MSI, DEB, AES-encrypted ZIP.
 - New tools: Batch Extract, Join Split Parts, Convert archive,
   Checksum (SHA-256/MD5), saved passwords (Keychain auto-try).
 - About shows Lazura's GitHub profile picture; version reads the bundle.
+
+## v0.4 status (2026-12-30)
+
+UI error-class fixes, no new formats:
+
+- fileImporter cancel (CocoaError.userCancelled / 3072) is silent
+  everywhere; other picker errors surface as alerts in Home, Pack It,
+  Batch, Join and Checksum (previously swallowed in Pack/Tools).
+  onOpenURL import failure alerts instead of failing silently.
+- Passwords: saved passwords auto-try when entries are encrypted and
+  no password is set (payload probe on the smallest encrypted entry),
+  gated on the save-passwords setting; Keychain save only after a
+  successful extract/verify, never on mere listing; wrong password
+  clears the field; Open disabled while the field is empty.
+- Sheet chaining: Peek preview/share, Doctor, password prompt,
+  Doctor-recover and Join result present after a 0.45s dismissal delay
+  instead of same-tick (which dropped them).
+- Cancel: Pack/Batch/Join imports check the job control per file;
+  partial output cleaned on fail/cancel (extract/recovered folder,
+  pack file + split parts, joined file). Storage Saver ZIP keeps its
+  partial extract on failure — the archive copy was being consumed,
+  so those files may be the only copy.
+- Storage Saver / delete-after-extract only consume the Inbox copy;
+  a Library/nested archive is imported to Inbox first.
+- Select mode: Extract disabled when selecting with 0 picked (no
+  fall-through to extract-all); All/None scoped to the filtered list.
+- Library: whole-row tap (incl. folder rows), delete errors surfaced;
+  Clear Inbox confirms first, prunes Recents, recomputes size.
+- Crash alert once per launch; Crash Logs load async with a spinner
+  and open scrolled to the bottom. Home import shows progress.
+- Settings format grid adds XLSX/PPTX/ODT and explicit
+  TAR.GZ/TAR.BZ2/TAR.XZ; About pfp keeps loading vs failure states
+  distinct. Version 0.4 (build 4).

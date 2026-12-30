@@ -27,6 +27,8 @@ struct ArchiveDetailView: View {
     @State private var password = ""
     @State private var needsPassword = false
     @State private var showingPasswordPrompt = false
+    @State private var passwordPromptMessage =
+        "This archive is encrypted. Enter its password to peek inside."
     @State private var previewURL: URL?
     @State private var nestedArchive: URL?
     @State private var confirmStorageSaver = false
@@ -46,6 +48,13 @@ struct ArchiveDetailView: View {
     }
     private var totalSize: Int64 { ArchiveEngine.saturatingSum(entries.map { $0.size }) }
     private var encrypted: Bool { entries.contains { $0.encrypted } }
+    /// Visible (filtered) file paths, for select All/None scoping.
+    private var filteredFilePaths: Set<String> {
+        Set(filtered.filter { !$0.isDirectory }.map { $0.path })
+    }
+    private var allFilteredSelected: Bool {
+        !filteredFilePaths.isEmpty && filteredFilePaths.isSubset(of: selected)
+    }
 
     var body: some View {
         ZStack {
@@ -99,9 +108,10 @@ struct ArchiveDetailView: View {
         .alert("Password needed", isPresented: $showingPasswordPrompt) {
             SecureField("Archive password", text: $password)
             Button("Open") { Task { await load() } }
+                .disabled(password.isEmpty)
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This archive is encrypted. Enter its password to peek inside.")
+            Text(passwordPromptMessage)
         }
         .alert("Storage Saver", isPresented: $confirmStorageSaver) {
             Button("Extract + clean behind", role: .destructive) {
@@ -180,7 +190,7 @@ struct ArchiveDetailView: View {
                     Label("Checksum (SHA-256)", systemImage: "number.square")
                 }
                 Button {
-                    shareURL = archive
+                    haveDelayed { shareURL = archive }
                 } label: {
                     Label("Share archive file", systemImage: "square.and.arrow.up")
                 }
@@ -232,16 +242,17 @@ struct ArchiveDetailView: View {
             TextField("Search inside archive", text: $search)
                 .autocorrectionDisabled()
             if selecting {
-                Button(selected.count == filtered.filter({ !$0.isDirectory }).count
-                       && !filtered.isEmpty ? "None" : "All") {
-                    let files = filtered.filter { !$0.isDirectory }
-                    if selected.count == files.count {
-                        selected.removeAll()
+                // All/None applies to the filtered (visible) files only;
+                // selections outside the current search are kept.
+                Button(allFilteredSelected ? "None" : "All") {
+                    if allFilteredSelected {
+                        selected.subtract(filteredFilePaths)
                     } else {
-                        selected = Set(files.map { $0.path })
+                        selected.formUnion(filteredFilePaths)
                     }
                 }
                 .font(.subheadline.weight(.semibold))
+                .disabled(filteredFilePaths.isEmpty)
             }
             Button(selecting ? "Done" : "Select") {
                 selecting.toggle()
@@ -334,7 +345,10 @@ struct ArchiveDetailView: View {
     private var actionBar: some View {
         VStack(spacing: 9) {
             Button {
-                if selecting, !selected.isEmpty {
+                if selecting {
+                    // Selecting with nothing picked must never fall
+                    // through to extract-all (button is disabled too).
+                    guard !selected.isEmpty else { return }
                     runExtract(selected: selected, storageSaver: false)
                 } else if storageSaverDefault {
                     confirmStorageSaver = true
@@ -342,16 +356,19 @@ struct ArchiveDetailView: View {
                     runExtract(selected: nil, storageSaver: false)
                 }
             } label: {
-                Text(selecting && !selected.isEmpty
-                     ? "Extract \(selected.count) selected"
+                Text(selecting
+                     ? (selected.isEmpty ? "Select files to extract"
+                        : "Extract \(selected.count) selected")
                      : (storageSaverDefault ? "Extract (Storage Saver)" : "Extract all"))
                     .font(.headline)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 16)
-                    .background(accent, in: RoundedRectangle(
-                        cornerRadius: 18, style: .continuous))
+                    .background(selecting && selected.isEmpty ? Color.gray : accent,
+                                in: RoundedRectangle(
+                                    cornerRadius: 18, style: .continuous))
                     .foregroundStyle(.black)
             }
+            .disabled(selecting && selected.isEmpty)
             HStack(spacing: 9) {
                 Button {
                     confirmStorageSaver = true
@@ -361,6 +378,10 @@ struct ArchiveDetailView: View {
                         .frame(maxWidth: .infinity).padding(.vertical, 12)
                 }
                 .haveCard(cornerRadius: 16)
+                // Storage Saver extracts everything; it would ignore the
+                // current selection, so it is off while selecting.
+                .disabled(selecting)
+                .opacity(selecting ? 0.45 : 1)
                 Button {
                     runDoctor()
                 } label: {
@@ -397,7 +418,7 @@ struct ArchiveDetailView: View {
                         if !report.healthy, !report.recoveredEntries.isEmpty {
                             Button {
                                 showingDoctor = false
-                                runRecover()
+                                haveDelayed { runRecover() }
                             } label: {
                                 Text("Extract recovered files")
                                     .font(.headline)
@@ -429,11 +450,54 @@ struct ArchiveDetailView: View {
 
     // MARK: Actions
 
+    /// Save the current password to Keychain. Call ONLY after it has
+    /// actually worked (successful extract or payload verify) — listing
+    /// an archive does not prove the password (ZIP entries list fine
+    /// with a wrong one), so a merely-typed password is never saved.
+    private func saveVerifiedPassword() {
+        if savePasswords, !password.isEmpty, encrypted || needsPassword {
+            PasswordStore.save(password)
+        }
+    }
+
+    /// Verify a candidate password against the smallest encrypted file
+    /// entry (payload probe to temp, deleted after). Returns true/false,
+    /// or nil when inconclusive (no small encrypted entry, or the probe
+    /// failed for a non-password reason like corruption).
+    private func verifyPassword(_ candidate: String,
+                                entries: [ArchiveEntry]) async -> Bool? {
+        guard let probe = entries
+            .filter({ $0.encrypted && !$0.isDirectory && $0.size > 0 })
+            .min(by: { $0.size < $1.size }),
+            probe.size <= 64_000_000 else { return nil }
+        let url = archive
+        do {
+            let temp = try await Task.detached(priority: .userInitiated) {
+                try ArchiveEngine.extractSingle(url, entry: probe,
+                                                password: candidate)
+            }.value
+            // extractSingle puts the file in its own temp folder.
+            try? FileManager.default.removeItem(
+                at: temp.deletingLastPathComponent())
+            return true
+        } catch let error as ArchiveError {
+            switch error {
+            case .encrypted, .wrongPassword:
+                return false
+            default:
+                return nil
+            }
+        } catch {
+            return nil
+        }
+    }
+
     private func load() async {
         loading = true
         defer { loading = false }
         let url = archive
         var pass = password.isEmpty ? nil : password
+        var passProvenByList = false
         do {
             var result: (format: ArchiveFormat, entries: [ArchiveEntry])
             do {
@@ -441,9 +505,10 @@ struct ArchiveDetailView: View {
                     try ArchiveEngine.list(url, password: pass)
                 }.value
             } catch let error as ArchiveError {
-                // Encrypted + no password typed: auto-try saved passwords.
+                // Listing itself needs the password (7Z/RAR headers):
+                // auto-try saved passwords, gated on the setting.
                 var recovered: (format: ArchiveFormat, entries: [ArchiveEntry])?
-                if pass == nil, case .encrypted = error {
+                if pass == nil, savePasswords, case .encrypted = error {
                     for saved in PasswordStore.all() {
                         if let attempt = try? await Task.detached(priority: .userInitiated, operation: {
                             try ArchiveEngine.list(url, password: saved)
@@ -451,6 +516,7 @@ struct ArchiveDetailView: View {
                             recovered = attempt
                             pass = saved
                             password = saved
+                            passProvenByList = true
                             HaveLog.log("saved password opened \(url.lastPathComponent)")
                             break
                         }
@@ -459,28 +525,59 @@ struct ArchiveDetailView: View {
                 guard let recovered else { throw error }
                 result = recovered
             }
-            if let pass, savePasswords {
-                PasswordStore.save(pass)
-            }
             format = result.format
             entries = result.entries
             HaveLog.log("listed \(url.lastPathComponent): \(result.entries.count) entries, total \(ArchiveEngine.saturatingSum(result.entries.map { $0.size })) bytes")
             loadError = nil
-            needsPassword = result.entries.contains { $0.encrypted } && pass == nil
-            if pass != nil { needsPassword = false }
+            // Entries are encrypted but listing worked without/with a
+            // password (ZIP): the password is unproven until a payload
+            // probe passes.
+            let hasEncrypted = result.entries.contains { $0.encrypted }
+            needsPassword = hasEncrypted && pass == nil
+            if hasEncrypted, let typed = pass, !passProvenByList {
+                let verdict = await verifyPassword(typed, entries: result.entries)
+                if verdict == false {
+                    // Wrong password: clear it, never save it, re-prompt.
+                    password = ""
+                    pass = nil
+                    needsPassword = true
+                    loadError = nil
+                    passwordPromptMessage = "Wrong password. Try again."
+                } else if verdict == true {
+                    saveVerifiedPassword()
+                    needsPassword = false
+                }
+                // Inconclusive probe: keep the password for extract,
+                // save it only if that extract succeeds.
+            } else if hasEncrypted, pass == nil, savePasswords {
+                // No password yet: auto-try saved ones against a payload.
+                for saved in PasswordStore.all() {
+                    if await verifyPassword(saved, entries: result.entries) == true {
+                        password = saved
+                        pass = saved
+                        needsPassword = false
+                        HaveLog.log("saved password verified \(url.lastPathComponent)")
+                        break
+                    }
+                }
+            }
             if depth == 0 {
                 recents.add(url, format: result.format.rawValue)
             }
-            if needsPassword { showingPasswordPrompt = true }
+            if needsPassword {
+                haveDelayed { showingPasswordPrompt = true }
+            }
         } catch let error as ArchiveError {
             if case .encrypted = error {
                 needsPassword = true
                 loadError = "This archive is password-protected."
-                showingPasswordPrompt = true
+                haveDelayed { showingPasswordPrompt = true }
             } else if case .wrongPassword = error {
+                password = ""
                 needsPassword = true
                 loadError = "Wrong password."
-                showingPasswordPrompt = true
+                passwordPromptMessage = "Wrong password. Try again."
+                haveDelayed { showingPasswordPrompt = true }
             } else {
                 loadError = error.localizedDescription
             }
@@ -525,12 +622,15 @@ struct ArchiveDetailView: View {
                         Task { @MainActor in job.update(fraction: fraction, label: label) }
                     }
                 }.value
+                saveVerifiedPassword()
                 job.finish(message: entry.name)
                 showingJob = false
-                if isArchiveName(entry.name) {
-                    nestedArchive = temp
-                } else {
-                    previewURL = temp
+                haveDelayed {
+                    if isArchiveName(entry.name) {
+                        nestedArchive = temp
+                    } else {
+                        previewURL = temp
+                    }
                 }
             } catch {
                 job.fail(error)
@@ -553,9 +653,10 @@ struct ArchiveDetailView: View {
                         Task { @MainActor in job.update(fraction: fraction, label: label) }
                     }
                 }.value
+                saveVerifiedPassword()
                 job.finish(message: entry.name)
                 showingJob = false
-                shareURL = temp
+                haveDelayed { shareURL = temp }
             } catch {
                 job.fail(error)
             }
@@ -598,42 +699,65 @@ struct ArchiveDetailView: View {
         showingJob = true
         let control = job.control
         let deleteAfterExtract = deleteAfter || (storageSaver && !isZip)
+        // Storage Saver / delete-after may only consume HaveIt's own
+        // Inbox copy. An archive opened from Library (or a nested temp)
+        // is imported to Inbox first; the original is never deleted.
+        let needsInboxCopy = storageSaver || deleteAfterExtract
         Task {
             do {
-                let count = try await Task.detached(priority: .userInitiated) { () throws -> Int in
+                let (count, workURL) = try await Task.detached(priority: .userInitiated) { () throws -> (Int, URL) in
                     let progress: ArchiveEngine.Progress = { fraction, label in
                         Task { @MainActor in
                             job.update(fraction: fraction, label: label)
                         }
                     }
+                    var workURL = url
+                    if needsInboxCopy, !haveIsInInbox(url) {
+                        workURL = try AppDirs.importToInbox(url)
+                    }
                     if storageSaver, isZip, selected == nil {
-                        return try StorageSaver.extractZipCleaningBehind(
-                            url, into: destination, password: pass,
+                        let count = try StorageSaver.extractZipCleaningBehind(
+                            workURL, into: destination, password: pass,
                             control: control, progress: progress)
+                        return (count, workURL)
                     }
                     let count = try ArchiveEngine.extract(
-                        url, selected: selected, into: destination, password: pass,
-                        control: control, progress: progress)
+                        workURL, selected: selected, into: destination,
+                        password: pass, control: control, progress: progress)
                     if deleteAfterExtract {
-                        try? FileManager.default.removeItem(at: url)
+                        try? FileManager.default.removeItem(at: workURL)
                     }
-                    return count
+                    return (count, workURL)
                 }.value
                 HaveLog.log("extract DONE \(url.lastPathComponent): \(count) files -> \(destination.lastPathComponent)")
+                saveVerifiedPassword()
                 job.finish(message: "\(count) files extracted to \(destination.lastPathComponent)")
                 if (storageSaver && isZip) || deleteAfterExtract {
-                    recents.remove(RecentArchive(path: url.path, name: "",
+                    // Only the consumed Inbox copy leaves Recents; a
+                    // Library original that was imported first stays.
+                    recents.remove(RecentArchive(path: workURL.path, name: "",
                                                  size: 0, format: "", date: Date()))
                 }
             } catch {
                 HaveLog.log("extract FAILED \(url.lastPathComponent): \(error.localizedDescription)")
+                // Clean the partial output folder on fail/cancel. Except
+                // Storage Saver ZIP: the archive copy was being consumed
+                // behind the extract, so the partial files may be the
+                // only copy left — keep them.
+                if !(storageSaver && isZip) {
+                    try? FileManager.default.removeItem(at: destination)
+                }
                 job.fail(error)
                 if let archiveError = error as? ArchiveError {
                     switch archiveError {
                     case .encrypted, .wrongPassword:
+                        if case .wrongPassword = archiveError {
+                            password = ""
+                            passwordPromptMessage = "Wrong password. Try again."
+                        }
                         needsPassword = true
                         showingJob = false
-                        showingPasswordPrompt = true
+                        haveDelayed { showingPasswordPrompt = true }
                     default:
                         break
                     }
@@ -662,7 +786,7 @@ struct ArchiveDetailView: View {
             }
             job.finish(message: "Doctor done")
             showingJob = false
-            showingDoctor = true
+            haveDelayed { showingDoctor = true }
         }
     }
 
@@ -691,8 +815,10 @@ struct ArchiveDetailView: View {
                         url, selected: nil, into: destination, password: pass,
                         control: control, progress: progress)
                 }.value
+                saveVerifiedPassword()
                 job.finish(message: "\(count) files recovered to \(destination.lastPathComponent)")
             } catch {
+                try? FileManager.default.removeItem(at: destination)
                 job.fail(error)
             }
         }
@@ -715,6 +841,7 @@ struct ArchiveDetailView: View {
                         Task { @MainActor in job.update(fraction: fraction, label: label) }
                     }
                 }.value
+                saveVerifiedPassword()
                 job.finish(message: "Converted to \(output.lastPathComponent) in Library")
             } catch {
                 job.fail(error)

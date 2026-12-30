@@ -15,6 +15,7 @@ struct PackView: View {
     @StateObject private var job = JobState()
     @State private var showingJob = false
     @State private var shareURLs: [URL] = []
+    @State private var errorMessage: String?
 
     private func isFolder(_ url: URL) -> Bool {
         (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
@@ -197,58 +198,77 @@ struct PackView: View {
         .fileImporter(isPresented: $picking,
                       allowedContentTypes: [.item, .folder],
                       allowsMultipleSelection: true) { result in
-            if case .success(let urls) = result {
+            switch result {
+            case .success(let urls):
+                guard !urls.isEmpty else { return }
                 job.start("Importing picks…")
                 showingJob = true
+                let control = job.control
                 Task {
-                    let imported = await Task.detached(priority: .userInitiated) {
-                        Self.importPicked(urls)
-                    }.value
-                    picked = imported
-                    if let first = imported.first, name == "Archive" {
-                        name = ArchiveEngine.baseName(of: first)
-                    }
-                    if imported.count < urls.count {
-                        job.finish(message: "\(imported.count) of \(urls.count) imported — some could not be copied")
-                    } else {
-                        job.finish(message: "\(imported.count) picked")
-                        showingJob = false
+                    do {
+                        let imported = try await Task.detached(priority: .userInitiated) {
+                            try Self.importPicked(urls, control: control)
+                        }.value
+                        picked = imported
+                        if let first = imported.first, name == "Archive" {
+                            name = ArchiveEngine.baseName(of: first)
+                        }
+                        if imported.count < urls.count {
+                            job.finish(message: "\(imported.count) of \(urls.count) imported — some could not be copied")
+                        } else {
+                            job.finish(message: "\(imported.count) picked")
+                            showingJob = false
+                        }
+                    } catch {
+                        // Cancelled import keeps the previous picks.
+                        job.fail(error)
                     }
                 }
+            case .failure(let error):
+                if !isPickerCancel(error) {
+                    errorMessage = error.localizedDescription
+                }
             }
+        }
+        .alert("Pack It", isPresented: .constant(errorMessage != nil)) {
+            Button("OK") { errorMessage = nil }
+        } message: {
+            Text(errorMessage ?? "")
         }
         .sheet(isPresented: $showingJob) {
             ProgressSheet(job: job)
         }
     }
 
-    private static func importPicked(_ urls: [URL]) -> [URL] {
+    private static func importPicked(_ urls: [URL],
+                                     control: ExtractControl) throws -> [URL] {
         // Copy into inbox so packing survives picker scope ending.
-        var picked = urls.compactMap { url -> URL? in
-                    let scoped = url.startAccessingSecurityScopedResource()
-                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                    var isDir: ObjCBool = false
-                    if FileManager.default.fileExists(atPath: url.path,
-                                                      isDirectory: &isDir),
-                       isDir.boolValue {
-                        return url // folders: read during pack via bookmark-less scope may expire; copy below
+        // Cancel is checked per file (a single huge copy still runs to
+        // completion — FileManager copy has no cancel hook).
+        var picked: [URL] = []
+        for url in urls {
+            try control.check()
+            let scoped = url.startAccessingSecurityScopedResource()
+            var isDir: ObjCBool = false
+            let isFolder = FileManager.default.fileExists(
+                atPath: url.path, isDirectory: &isDir) && isDir.boolValue
+            if isFolder {
+                // Folder pick: copy the folder into inbox too.
+                if url.path.hasPrefix(AppDirs.inbox.path + "/") {
+                    picked.append(url)
+                } else {
+                    let dest = ArchiveEngine.dedupedFolder(
+                        url.lastPathComponent, in: AppDirs.inbox)
+                    if (try? FileManager.default.copyItem(at: url, to: dest)) != nil {
+                        picked.append(dest)
                     }
-                    return try? AppDirs.importToInbox(url)
                 }
-                // Folder picks: copy the folder into inbox too.
-                picked = picked.map { url in
-                    var isDir: ObjCBool = false
-                    guard FileManager.default.fileExists(atPath: url.path,
-                                                         isDirectory: &isDir),
-                          isDir.boolValue,
-                          !url.path.hasPrefix(AppDirs.inbox.path + "/") else { return url }
-                    let scoped = url.startAccessingSecurityScopedResource()
-                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                    let dest = ArchiveEngine.dedupedFolder(url.lastPathComponent,
-                                                           in: AppDirs.inbox)
-                    try? FileManager.default.copyItem(at: url, to: dest)
-                    return dest
-                }
+            } else if let imported = try? AppDirs.importToInbox(url) {
+                picked.append(imported)
+            }
+            if scoped { url.stopAccessingSecurityScopedResource() }
+            try control.check()
+        }
         return picked
     }
 
@@ -264,13 +284,34 @@ struct PackView: View {
         Task {
             do {
                 let urls = try await Task.detached(priority: .userInitiated) {
-                    try PackEngine.pack(picked: files, name: packName,
-                                        format: packFormat, password: pass,
-                                        splitSize: split, into: AppDirs.documents,
-                                        control: control) { fraction, label in
-                        Task { @MainActor in
-                            job.update(fraction: fraction, label: label)
+                    // Snapshot Documents so a failed/cancelled pack can
+                    // remove exactly the partial output it created
+                    // (archive file and/or split parts).
+                    let directory = AppDirs.documents
+                    let before = Set(((try? FileManager.default
+                        .contentsOfDirectory(at: directory,
+                                             includingPropertiesForKeys: nil)) ?? [])
+                        .map { $0.path })
+                    do {
+                        return try PackEngine.pack(
+                            picked: files, name: packName,
+                            format: packFormat, password: pass,
+                            splitSize: split, into: directory,
+                            control: control) { fraction, label in
+                            Task { @MainActor in
+                                job.update(fraction: fraction, label: label)
+                            }
                         }
+                    } catch {
+                        let prefix = ArchiveEngine.sanitize(packName)
+                        let after = (try? FileManager.default
+                            .contentsOfDirectory(at: directory,
+                                                 includingPropertiesForKeys: nil)) ?? []
+                        for url in after where !before.contains(url.path)
+                            && url.lastPathComponent.hasPrefix(prefix) {
+                            try? FileManager.default.removeItem(at: url)
+                        }
+                        throw error
                     }
                 }.value
                 shareURLs = urls

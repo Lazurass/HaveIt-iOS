@@ -1,10 +1,18 @@
 import Foundation
 import UnrarKit
 
-// RAR / RAR5 via UnrarKit (UnRAR engine). Listing, selective extraction
-// (extractData per file, CRC-verified), password support.
+// RAR / RAR5 via UnrarKit (UnRAR engine). Listing, per-file extraction
+// (extractData per file; UnRAR verifies CRC internally), password support.
 
 enum RarEngine {
+    /// macOS metadata (__MACOSX/…, AppleDouble ._* files): skipped on
+    /// extract instead of refusing the whole archive.
+    static func isMacMetadata(_ path: String) -> Bool {
+        let components = path.split(separator: "/")
+        if components.contains("__MACOSX") { return true }
+        return components.last?.hasPrefix("._") == true
+    }
+
     private static func open(_ archive: URL, password: String?) throws -> URKArchive {
         let rar: URKArchive
         do {
@@ -17,24 +25,37 @@ enum RarEngine {
         return rar
     }
 
-    static func list(_ archive: URL, password: String?) throws -> [ArchiveEntry] {
-        let rar = try open(archive, password: password)
-        let infos: [URKFileInfo]
+    private static func listInfos(_ rar: URKArchive,
+                                  password: String?) throws -> [URKFileInfo] {
         do {
-            infos = try rar.listFileInfo()
+            return try rar.listFileInfo()
         } catch {
-            if rar.isPasswordProtected(), password == nil {
-                throw ArchiveError.encrypted
+            if rar.isPasswordProtected() {
+                // No password yet vs a password that didn't work are
+                // different prompts in the UI.
+                if password == nil || password?.isEmpty == true {
+                    throw ArchiveError.encrypted
+                }
+                throw ArchiveError.wrongPassword
             }
             throw ArchiveError.corrupt(
                 "could not list RAR contents (\(error.localizedDescription))")
         }
+    }
+
+    static func list(_ archive: URL, password: String?) throws -> [ArchiveEntry] {
+        let rar = try open(archive, password: password)
+        let infos = try listInfos(rar, password: password)
         return infos.map {
+            // No KVC value(forKey: "CRC"): URKFileInfo has no such
+            // property, and KVC on a missing key raises an ObjC
+            // exception Swift cannot catch. UnRAR verifies CRC during
+            // extraction itself, so no manual check is needed either.
             ArchiveEntry(path: $0.filename, size: $0.uncompressedSize,
                          compressedSize: $0.compressedSize,
                          isDirectory: $0.isDirectory,
                          encrypted: $0.isEncryptedWithPassword,
-                         crc32: ($0.value(forKey: "CRC") as? NSNumber)?.uint32Value ?? 0)
+                         crc32: 0)
         }
     }
 
@@ -46,15 +67,12 @@ enum RarEngine {
             guard let password, !password.isEmpty else { throw ArchiveError.encrypted }
             if !rar.validatePassword() { throw ArchiveError.wrongPassword }
         }
-        let infos: [URKFileInfo]
-        do {
-            infos = try rar.listFileInfo()
-        } catch {
-            throw ArchiveError.corrupt(
-                "could not list RAR contents (\(error.localizedDescription))")
-        }
+        let infos = try listInfos(rar, password: password)
+        // Skip macOS metadata rather than refusing the whole archive
+        // (safeDestination rejects AppleDouble paths).
         let wanted = infos.filter {
-            !$0.isDirectory && ArchiveEngine.isSelected($0.filename, in: selected)
+            !isMacMetadata($0.filename)
+                && ArchiveEngine.isSelected($0.filename, in: selected)
         }
         // Zip-slip pre-check before extracting anything.
         for info in wanted
@@ -62,54 +80,63 @@ enum RarEngine {
             throw ArchiveError.unsupported(
                 "RAR contains an unsafe path (\(info.filename)); extraction refused.")
         }
-        if selected == nil {
-            // Whole archive: use UnRAR's streaming extractor.
-            let nsProgress = Progress(totalUnitCount: 100)
-            rar.progress = nsProgress
-            let observation = nsProgress.observe(\.fractionCompleted) { observed, _ in
-                if control.cancelled {
-                    observed.cancel()
-                } else {
-                    progress(observed.fractionCompleted, "RAR · \(archive.lastPathComponent)")
-                }
-            }
-            defer { observation.invalidate() }
-            do {
-                try rar.extractFiles(to: destination.path, overwrite: true)
-            } catch {
-                if control.cancelled { throw ArchiveError.cancelled }
-                throw ArchiveError.corrupt(
-                    "UnRAR extraction failed — archive may be damaged (\(error.localizedDescription))")
-            }
-            progress(1, "Done")
-            return wanted.count
+        if wanted.contains(where: { $0.isEncryptedWithPassword }),
+           password == nil || password?.isEmpty == true {
+            throw ArchiveError.encrypted
         }
+        // Always extract per file (no whole-archive native path): that
+        // keeps progress/cancel/metadata-skip/zip-slip behavior identical
+        // for "extract all" and selective extraction.
+        let total = max(1, ArchiveEngine.saturatingSum(
+            wanted.filter { !$0.isDirectory }.map { $0.uncompressedSize }))
+        var done: Int64 = 0
         var count = 0
-        for (index, info) in wanted.enumerated() {
+        for info in wanted {
             try control.check()
-            progress(Double(index) / Double(max(1, wanted.count)), "RAR · \(info.filename)")
             guard let target = ArchiveEngine.safeDestination(entryPath: info.filename,
                                                              in: destination) else { continue }
+            if info.isDirectory {
+                try FileManager.default.createDirectory(at: target,
+                                                        withIntermediateDirectories: true)
+                continue
+            }
+            progress(Double(done) / Double(total), "RAR · \(info.filename)")
+            done = ArchiveEngine.saturatingAdd(done, info.uncompressedSize)
             // extractData loads the whole file into memory — refuse
             // entries big enough to jetsam the app, say so honestly.
             guard info.uncompressedSize <= 512 * 1024 * 1024 else {
                 throw ArchiveError.unsupported(
-                    "\(info.filename) is over 512 MB; selective RAR extract would load it into memory. Use Extract all instead (streams).")
+                    "\(info.filename) is over 512 MB; RAR extraction would load it into memory, so HaveIt can't extract it safely.")
             }
-            let data: Data
+            let existedBefore = FileManager.default.fileExists(atPath: target.path)
             do {
-                data = try rar.extractData(info)
+                let data: Data
+                do {
+                    data = try rar.extractData(info)
+                } catch {
+                    if control.cancelled { throw ArchiveError.cancelled }
+                    if info.isEncryptedWithPassword {
+                        throw (password == nil || password?.isEmpty == true)
+                            ? ArchiveError.encrypted
+                            : ArchiveError.wrongPassword
+                    }
+                    throw ArchiveError.corrupt(
+                        "could not extract \(info.filename) (\(error.localizedDescription))")
+                }
+                try control.check()
+                try FileManager.default.createDirectory(
+                    at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                // Atomic write: a failure never leaves a partial file
+                // at the target path.
+                try data.write(to: target, options: .atomic)
             } catch {
-                throw ArchiveError.corrupt(
-                    "could not extract \(info.filename) (\(error.localizedDescription))")
+                // Clean up a partial file we created; never delete a
+                // file that was already there before extraction.
+                if !existedBefore {
+                    try? FileManager.default.removeItem(at: target)
+                }
+                throw error
             }
-            let expectedCRC = (info.value(forKey: "CRC") as? NSNumber)?.uint32Value ?? 0
-            if expectedCRC != 0, CRC32.checksum(data: data) != expectedCRC {
-                throw ArchiveError.corrupt("CRC mismatch for \(info.filename)")
-            }
-            try FileManager.default.createDirectory(
-                at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try data.write(to: target)
             count += 1
         }
         progress(1, "Done")

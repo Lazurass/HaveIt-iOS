@@ -4,6 +4,14 @@ import Foundation
 // TAR, GZIP/TAR.GZ, ISO9660 — pure Swift, adapted from Gimme's proven
 // extractor and extended with listing + selective extraction for Peek.
 
+private extension FileHandle {
+    /// read(upToCount:) throws on I/O error; readData(ofLength:) silently
+    /// returns short data, which looks exactly like a truncated archive.
+    func readUpTo(_ count: Int) throws -> Data {
+        try read(upToCount: count) ?? Data()
+    }
+}
+
 enum TarEngine {
     private struct RawEntry {
         var name: String
@@ -19,29 +27,50 @@ enum TarEngine {
         var offset: Int64 = 0
         var pendingLongName: String?
         var pendingPaxPath: String?
+        var pendingPaxSize: Int64?
         let archiveSize = ArchiveEngine.fileSize(archive)
-        while true {
-            guard offset >= 0, offset < archiveSize, entries.count <= 2_000_000 else { break }
+        while offset < archiveSize {
+            guard offset >= 0, entries.count <= 2_000_000 else { break }
             try handle.seek(toOffset: UInt64(offset))
-            let header = handle.readData(ofLength: 512)
-            if header.count < 512 { break }
+            let header = try handle.readUpTo(512)
+            if header.count < 512 {
+                // Partial trailing block: zero padding is fine, anything
+                // else is a truncated header — say so instead of silently
+                // listing only the entries before it.
+                if header.allSatisfy({ $0 == 0 }) { break }
+                throw ArchiveError.corrupt(
+                    "truncated TAR header at byte \(offset) — the archive is incomplete")
+            }
             if header.allSatisfy({ $0 == 0 }) { break }
-            let name = pendingPaxPath ?? pendingLongName ?? ustarName(header)
-            pendingLongName = nil
-            pendingPaxPath = nil
-            let size = parseSize(header)
+            let typeFlag = header[header.startIndex + 156]
+            let isMeta = typeFlag == UInt8(ascii: "L")
+                || typeFlag == UInt8(ascii: "x") || typeFlag == UInt8(ascii: "g")
+            let headerSize = parseSize(header)
+            // Pax size= overrides the (possibly truncated/zero) header
+            // size field for the following file entry.
+            let size = isMeta ? headerSize : (pendingPaxSize ?? headerSize)
+            let name = isMeta ? ustarName(header)
+                : (pendingPaxPath ?? pendingLongName ?? ustarName(header))
+            if !isMeta {
+                pendingLongName = nil
+                pendingPaxPath = nil
+                pendingPaxSize = nil
+            }
             guard size >= 0, size <= (Int64(1) << 62) else {
                 throw ArchiveError.corrupt("TAR entry size out of range")
             }
-            let typeFlag = header[156]
             let dataOffset = offset + 512
+            guard ArchiveEngine.saturatingAdd(dataOffset, size) <= archiveSize else {
+                throw ArchiveError.corrupt(
+                    "TAR entry \(name.isEmpty ? "(unnamed)" : name) is truncated — the archive is incomplete")
+            }
             switch typeFlag {
             case UInt8(ascii: "L"):
                 guard size <= 1024 * 1024 else {
                     throw ArchiveError.corrupt("TAR long-name entry too large")
                 }
                 try handle.seek(toOffset: UInt64(dataOffset))
-                let data = handle.readData(ofLength: Int(size))
+                let data = try handle.readUpTo(Int(size))
                 pendingLongName = String(data: data, encoding: .utf8)?
                     .trimmingCharacters(in: CharacterSet(charactersIn: "\0"))
             case UInt8(ascii: "x"), UInt8(ascii: "g"):
@@ -49,8 +78,17 @@ enum TarEngine {
                     throw ArchiveError.corrupt("TAR pax header too large")
                 }
                 try handle.seek(toOffset: UInt64(dataOffset))
-                let data = handle.readData(ofLength: Int(size))
-                if typeFlag == UInt8(ascii: "x") { pendingPaxPath = paxPath(data) }
+                let data = try handle.readUpTo(Int(size))
+                if typeFlag == UInt8(ascii: "x") {
+                    let records = paxRecords(data)
+                    if let path = records["path"], !path.isEmpty {
+                        pendingPaxPath = path
+                    }
+                    if let sizeText = records["size"],
+                       let paxSize = Int64(sizeText), paxSize >= 0 {
+                        pendingPaxSize = paxSize
+                    }
+                }
             case UInt8(ascii: "5"):
                 entries.append(RawEntry(name: name.hasSuffix("/") ? name : name + "/",
                                         size: 0, dataOffset: dataOffset, isDirectory: true))
@@ -136,53 +174,69 @@ enum TarEngine {
                      radix: 8) ?? 0
     }
 
-    private static func paxPath(_ data: Data) -> String? {
+    /// Pax extended-header records: "<length> key=value\n" repeated.
+    private static func paxRecords(_ data: Data) -> [String: String] {
+        let bytes = [UInt8](data)
+        var records: [String: String] = [:]
         var pos = 0
-        while pos < data.count {
-            guard let space = data[pos...].firstIndex(of: UInt8(ascii: " ")),
-                  let length = Int(String(data: data[pos..<space], encoding: .ascii) ?? ""),
+        while pos < bytes.count {
+            guard let space = bytes[pos...].firstIndex(of: UInt8(ascii: " ")),
+                  let length = Int(String(decoding: bytes[pos..<space], as: UTF8.self)),
                   length > (space - pos) + 1,
-                  pos + length <= data.count else { return nil }
-            let record = data[(space + 1)..<(pos + length)]
-            if let text = String(data: Data(record), encoding: .utf8),
-               text.hasPrefix("path=") {
-                return String(text.dropFirst(5))
-                    .trimmingCharacters(in: CharacterSet(charactersIn: "\n"))
+                  pos + length <= bytes.count else { break }
+            var record = Array(bytes[(space + 1)..<(pos + length)])
+            if record.last == UInt8(ascii: "\n") { record.removeLast() }
+            if let equals = record.firstIndex(of: UInt8(ascii: "=")) {
+                let key = String(decoding: record[..<equals], as: UTF8.self)
+                let value = String(decoding: record[(equals + 1)...], as: UTF8.self)
+                records[key] = value
             }
             pos += length
         }
-        return nil
+        return records
     }
 }
 
 enum GzipEngine {
-    private static func payloadOffset(_ handle: FileHandle) throws -> Int64 {
-        try handle.seek(toOffset: 0)
-        let head = handle.readData(ofLength: 10)
-        guard head.count == 10, head[0] == 0x1F, head[1] == 0x8B, head[2] == 8 else {
+    /// Offset of the deflate payload of the member starting at memberStart.
+    private static func payloadOffset(_ handle: FileHandle,
+                                      memberStart: Int64) throws -> Int64 {
+        try handle.seek(toOffset: UInt64(memberStart))
+        let head = try handle.readUpTo(10)
+        guard head.count == 10, head[head.startIndex] == 0x1F,
+              head[head.startIndex + 1] == 0x8B, head[head.startIndex + 2] == 8 else {
             throw ArchiveError.corrupt("not a gzip file")
         }
-        let flags = head[3]
-        var offset: Int64 = 10
+        let flags = head[head.startIndex + 3]
+        guard flags & 0xE0 == 0 else {
+            throw ArchiveError.corrupt("gzip header has reserved flag bits set")
+        }
+        var offset = memberStart + 10
         func skipBytes(_ count: Int) throws {
             try handle.seek(toOffset: UInt64(offset))
-            let data = handle.readData(ofLength: count)
-            guard data.count == count else { throw ArchiveError.corrupt("truncated gzip header") }
+            let data = try handle.readUpTo(count)
+            guard data.count == count else {
+                throw ArchiveError.corrupt("truncated gzip header")
+            }
             offset += Int64(count)
         }
         func skipZeroTerminated() throws {
             while true {
                 try handle.seek(toOffset: UInt64(offset))
-                let byte = handle.readData(ofLength: 1)
-                guard byte.count == 1 else { throw ArchiveError.corrupt("truncated gzip header") }
+                let byte = try handle.readUpTo(1)
+                guard byte.count == 1 else {
+                    throw ArchiveError.corrupt("truncated gzip header")
+                }
                 offset += 1
-                if byte[0] == 0 { break }
+                if byte[byte.startIndex] == 0 { break }
             }
         }
         if flags & 0x04 != 0 {
             try handle.seek(toOffset: UInt64(offset))
-            let lenData = handle.readData(ofLength: 2)
-            guard lenData.count == 2 else { throw ArchiveError.corrupt("truncated gzip header") }
+            let lenData = try handle.readUpTo(2)
+            guard lenData.count == 2 else {
+                throw ArchiveError.corrupt("truncated gzip header")
+            }
             offset += 2
             try skipBytes(Int(lenData.u16le(0)))
         }
@@ -192,22 +246,217 @@ enum GzipEngine {
         return offset
     }
 
+    private static func trailer(_ archive: URL, at offset: Int64) throws
+        -> (crc: UInt32, isize: UInt32) {
+        let data = try ArchiveEngine.readBytes(archive, offset: UInt64(offset), count: 8)
+        guard data.count == 8 else {
+            throw ArchiveError.corrupt("truncated gzip trailer")
+        }
+        return (data.u32le(0), data.u32le(4))
+    }
+
+    /// Inflate one member payload into segment and verify its trailer
+    /// (CRC-32 + ISIZE). Returns false on a trailer mismatch (wrong
+    /// candidate boundary / damaged member), throws on cancel/space/IO.
+    private static func inflateMember(_ archive: URL, handle: FileHandle,
+                                      headerEnd: Int64, trailerOffset: Int64,
+                                      to segment: URL,
+                                      control: ExtractControl) throws -> Bool {
+        let payloadLength = trailerOffset - headerEnd
+        guard payloadLength > 0 else { return false }
+        try handle.seek(toOffset: UInt64(headerEnd))
+        let crc: UInt32
+        do {
+            crc = try ArchiveEngine.inflateStream(
+                from: handle, compressedLength: payloadLength,
+                expectedSize: 0, to: segment, control: control)
+        } catch let error as ArchiveError {
+            if case .corrupt = error { return false }
+            throw error
+        }
+        let stored = try trailer(archive, at: trailerOffset)
+        let written = ArchiveEngine.fileSize(segment)
+        return crc == stored.crc
+            && UInt32(truncatingIfNeeded: written) == stored.isize
+    }
+
+    private static func appendFile(_ source: URL, to target: URL,
+                                   control: ExtractControl) throws {
+        let input = try FileHandle(forReadingFrom: source)
+        defer { try? input.close() }
+        let output = try FileHandle(forWritingTo: target)
+        defer { try? output.close() }
+        _ = try output.seekToEnd()
+        while true {
+            try control.check()
+            let chunk = try input.readUpTo(256 * 1024)
+            if chunk.isEmpty { break }
+            try output.write(contentsOf: chunk)
+        }
+    }
+
+    /// All offsets where a gzip member header might start (1F 8B 08).
+    /// Used only on the multi-member path; candidates are proven by
+    /// inflating + trailer verification, so false hits inside compressed
+    /// data are harmless (just wasted work).
+    private static func memberHeaderCandidates(_ handle: FileHandle,
+                                               totalSize: Int64,
+                                               control: ExtractControl) throws -> [Int64] {
+        var positions: [Int64] = []
+        var offset: Int64 = 0
+        var carry = Data()
+        let magic = Data([0x1F, 0x8B, 0x08])
+        while offset < totalSize {
+            try control.check()
+            try handle.seek(toOffset: UInt64(offset))
+            let chunk = try handle.readUpTo(256 * 1024)
+            if chunk.isEmpty { break }
+            let data = carry + chunk
+            let base = offset - Int64(carry.count)
+            var searchFrom = data.startIndex
+            while searchFrom < data.endIndex,
+                  let range = data.range(of: magic,
+                                         in: searchFrom..<data.endIndex) {
+                positions.append(base + Int64(range.lowerBound - data.startIndex))
+                guard positions.count <= 200_000 else {
+                    throw ArchiveError.corrupt("too many gzip member candidates")
+                }
+                searchFrom = range.lowerBound + 1
+            }
+            carry = Data(data.suffix(2))
+            offset += Int64(chunk.count)
+        }
+        return positions
+    }
+
+    /// Multi-member gzip (concatenated members, e.g. BGZF): each member
+    /// is inflated to a segment, trailer-verified, then appended.
+    private static func decompressMultiMember(_ archive: URL, handle: FileHandle,
+                                              totalSize: Int64, to target: URL,
+                                              control: ExtractControl) throws {
+        try FileManager.default.createDirectory(
+            at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        guard FileManager.default.createFile(atPath: target.path, contents: Data()) else {
+            throw ArchiveError.io(
+                "Couldn't create \(target.lastPathComponent) — the folder may be read-only or the storage is full.")
+        }
+        let candidates = try memberHeaderCandidates(handle, totalSize: totalSize,
+                                                    control: control)
+        var memberStart: Int64 = 0
+        var memberCount = 0
+        var candidateIndex = 0
+        while memberStart < totalSize {
+            try control.check()
+            let headerEnd = try payloadOffset(handle, memberStart: memberStart)
+            // Candidate boundaries: a following member header, with this
+            // member's 8-byte trailer immediately before it; plus the
+            // final-member boundary at EOF. The candidate pointer only
+            // moves forward (boundaries increase member by member), so
+            // many-member files (BGZF) stay linear.
+            while candidateIndex < candidates.count,
+                  candidates[candidateIndex] < headerEnd + 10 {
+                candidateIndex += 1
+            }
+            var advanced = false
+            var triedFinalBoundary = false
+            while !advanced {
+                let trailerOffset: Int64
+                if candidateIndex < candidates.count {
+                    trailerOffset = candidates[candidateIndex] - 8
+                    candidateIndex += 1
+                } else if !triedFinalBoundary {
+                    trailerOffset = totalSize - 8
+                    triedFinalBoundary = true
+                } else { break }
+                guard trailerOffset > headerEnd else { continue }
+                let segment = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("haveit-gzip-\(UUID().uuidString).part")
+                do {
+                    if try inflateMember(archive, handle: handle, headerEnd: headerEnd,
+                                         trailerOffset: trailerOffset, to: segment,
+                                         control: control) {
+                        try appendFile(segment, to: target, control: control)
+                        memberCount += 1
+                        memberStart = trailerOffset + 8
+                        advanced = true
+                    }
+                    try? FileManager.default.removeItem(at: segment)
+                } catch {
+                    try? FileManager.default.removeItem(at: segment)
+                    throw error
+                }
+            }
+            guard advanced else {
+                throw ArchiveError.corrupt(
+                    "gzip member \(memberCount + 1) failed CRC/size verification")
+            }
+        }
+        guard memberCount > 0 else {
+            throw ArchiveError.corrupt("gzip payload missing")
+        }
+    }
+
     static func decompress(_ archive: URL, to target: URL, control: ExtractControl) throws {
-        let totalSize = ArchiveEngine.fileSize(archive)
-        let handle = try FileHandle(forReadingFrom: archive)
-        defer { try? handle.close() }
-        let start = try payloadOffset(handle)
-        let payloadLength = totalSize - start - 8
-        guard payloadLength > 0 else { throw ArchiveError.corrupt("gzip payload missing") }
-        try handle.seek(toOffset: UInt64(start))
-        _ = try ArchiveEngine.inflateStream(from: handle, compressedLength: payloadLength,
-                                            expectedSize: 0, to: target, control: control)
+        var touchedTarget = false
+        do {
+            let totalSize = ArchiveEngine.fileSize(archive)
+            guard totalSize >= 18 else {
+                throw ArchiveError.corrupt("gzip file too small")
+            }
+            let handle = try FileHandle(forReadingFrom: archive)
+            defer { try? handle.close() }
+            let headerEnd = try payloadOffset(handle, memberStart: 0)
+            touchedTarget = totalSize - 8 > headerEnd
+            // Fast path: single member — inflate everything up to the
+            // final trailer and verify CRC + ISIZE against it.
+            var singleError: Error?
+            do {
+                let segmentOK = try inflateMember(
+                    archive, handle: handle, headerEnd: headerEnd,
+                    trailerOffset: totalSize - 8, to: target, control: control)
+                if segmentOK { return }
+                singleError = ArchiveError.corrupt(
+                    "gzip CRC/size mismatch — the file is damaged or incomplete")
+            } catch let error as ArchiveError {
+                switch error {
+                case .cancelled, .notEnoughSpace, .io: throw error
+                default: singleError = error
+                }
+            }
+            // Single-member verification failed: it may be concatenated
+            // members. If that also fails, report the single-member error
+            // (the accurate one for an ordinary damaged .gz).
+            do {
+                try decompressMultiMember(archive, handle: handle,
+                                          totalSize: totalSize, to: target,
+                                          control: control)
+            } catch let error as ArchiveError {
+                switch error {
+                case .cancelled, .notEnoughSpace, .io: throw error
+                default:
+                    HaveLog.breadcrumb(
+                        "gzip multi-member attempt failed: \(error.localizedDescription)")
+                    throw singleError ?? error
+                }
+            }
+        } catch {
+            // No partial output left behind (but never delete a
+            // pre-existing file we didn't get as far as truncating).
+            if touchedTarget { try? FileManager.default.removeItem(at: target) }
+            throw ArchiveError.ioFailure(
+                error, context: "Couldn't decompress \(archive.lastPathComponent)")
+        }
     }
 
     static func decompressToTemp(_ archive: URL, control: ExtractControl) throws -> URL {
         let temp = FileManager.default.temporaryDirectory
             .appendingPathComponent("haveit-\(UUID().uuidString).tar")
-        try decompress(archive, to: temp, control: control)
+        do {
+            try decompress(archive, to: temp, control: control)
+        } catch {
+            try? FileManager.default.removeItem(at: temp)
+            throw error
+        }
         return temp
     }
 
@@ -246,7 +495,7 @@ enum IsoEngine {
         var sector: Int64 = 16
         while sector < 64 {
             try handle.seek(toOffset: UInt64(sector * sectorSize))
-            let descriptor = handle.readData(ofLength: Int(sectorSize))
+            let descriptor = try handle.readUpTo(Int(sectorSize))
             guard descriptor.count == Int(sectorSize),
                   descriptor.subdata(in: 1..<6) == Data("CD001".utf8) else { break }
             let type = descriptor[0]
@@ -305,27 +554,43 @@ enum IsoEngine {
             progress(Double(copied) / Double(total), "ISO · \(file.path)")
             guard let target = ArchiveEngine.safeDestination(entryPath: file.path,
                                                              in: destination) else { continue }
-            try FileManager.default.createDirectory(
-                at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-            FileManager.default.createFile(atPath: target.path, contents: Data())
-            let out = try FileHandle(forWritingTo: target)
-            for extent in file.extents {
-                try handle.seek(toOffset: UInt64(extent.extent * sectorSize))
-                var remaining = extent.size
-                while remaining > 0 {
-                    try control.check()
-                    let wanted = Int(min(Int64(256 * 1024), remaining))
-                    let chunk = handle.readData(ofLength: wanted)
-                    if chunk.isEmpty {
-                        try? out.close()
-                        throw ArchiveError.corrupt("unexpected end of ISO image")
-                    }
-                    try out.write(contentsOf: chunk)
-                    remaining -= Int64(chunk.count)
-                    copied = ArchiveEngine.saturatingAdd(copied, Int64(chunk.count))
+            var out: FileHandle?
+            var createdFile = false
+            do {
+                try FileManager.default.createDirectory(
+                    at: target.deletingLastPathComponent(),
+                    withIntermediateDirectories: true)
+                guard FileManager.default.createFile(atPath: target.path,
+                                                     contents: Data()) else {
+                    throw ArchiveError.io(
+                        "Couldn't create \(target.lastPathComponent) — the folder may be read-only or the storage is full.")
                 }
+                createdFile = true
+                out = try FileHandle(forWritingTo: target)
+                for extent in file.extents {
+                    try handle.seek(toOffset: UInt64(extent.extent * sectorSize))
+                    var remaining = extent.size
+                    while remaining > 0 {
+                        try control.check()
+                        let wanted = Int(min(Int64(256 * 1024), remaining))
+                        let chunk = try handle.readUpTo(wanted)
+                        if chunk.isEmpty {
+                            throw ArchiveError.corrupt("unexpected end of ISO image")
+                        }
+                        try out?.write(contentsOf: chunk)
+                        remaining -= Int64(chunk.count)
+                        copied = ArchiveEngine.saturatingAdd(copied, Int64(chunk.count))
+                    }
+                }
+                try out?.close()
+                out = nil
+            } catch {
+                try? out?.close()
+                if createdFile { try? FileManager.default.removeItem(at: target) }
+                throw ArchiveError.ioFailure(
+                    error, context: "Couldn't write \(target.lastPathComponent)",
+                    needed: ArchiveEngine.saturatingSum(file.extents.map { $0.size }))
             }
-            try? out.close()
         }
         progress(1, "Done")
         return files.count
@@ -342,7 +607,7 @@ enum IsoEngine {
         visited.insert(record.extent)
         try control.check()
         try handle.seek(toOffset: UInt64(record.extent * sectorSize))
-        let data = handle.readData(ofLength: Int(record.size))
+        let data = try handle.readUpTo(Int(record.size))
         var pos = 0
         var pendingMulti: (name: String, extents: [(Int64, Int64)])?
         func flushMulti() {

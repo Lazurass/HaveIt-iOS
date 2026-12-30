@@ -35,6 +35,10 @@ enum AesZip {
         guard let keyLen = keyLength(strength: strength) else {
             throw ArchiveError.unsupported("Unknown AES strength \(strength).")
         }
+        guard !password.isEmpty else { throw ArchiveError.encrypted }
+        guard salt.count == saltLength(strength: strength) else {
+            throw ArchiveError.corrupt("truncated AES salt")
+        }
         let derivedLength = 2 * keyLen + 2
         var derived = [UInt8](repeating: 0, count: derivedLength)
         let passwordBytes = Array(password.utf8)
@@ -68,6 +72,7 @@ enum AesZip {
         private var keystreamPos = 0
         private var hmacContext = CCHmacContext()
         private let macKey: [UInt8]
+        private var cachedAuthCode: [UInt8]?
 
         init(keys: Keys) {
             key = keys.encryption
@@ -121,9 +126,13 @@ enum AesZip {
 
         /// First 10 bytes of HMAC-SHA1(ciphertext) — compare with stored auth.
         func authenticationCode() -> [UInt8] {
+            // CCHmacFinal must run once; cache for repeat callers.
+            if let cachedAuthCode { return cachedAuthCode }
             var mac = [UInt8](repeating: 0, count: Int(CC_SHA1_DIGEST_LENGTH))
             CCHmacFinal(&hmacContext, &mac)
-            return Array(mac.prefix(10))
+            let code = Array(mac.prefix(10))
+            cachedAuthCode = code
+            return code
         }
     }
 }

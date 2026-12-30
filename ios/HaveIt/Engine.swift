@@ -32,6 +32,8 @@ enum ArchiveError: LocalizedError {
     case wrongPassword
     case cancelled
     case notEnoughSpace(needed: Int64, free: Int64)
+    /// Plain-language file-system failure (permission, missing file, …).
+    case io(String)
 
     var errorDescription: String? {
         switch self {
@@ -40,9 +42,79 @@ enum ArchiveError: LocalizedError {
         case .encrypted: return "This archive is password-protected."
         case .wrongPassword: return "Wrong password."
         case .cancelled: return "Cancelled."
+        case .io(let message): return message
         case .notEnoughSpace(let needed, let free):
-            return "Not enough free space: needs \(ByteCountFormatter.string(fromByteCount: needed, countStyle: .file)), only \(ByteCountFormatter.string(fromByteCount: free, countStyle: .file)) free. Try Storage Saver or extract fewer files."
+            let neededText = needed > 0
+                ? "needs \(ByteCountFormatter.string(fromByteCount: needed, countStyle: .file)), "
+                : ""
+            return "Not enough free space: \(neededText)only \(ByteCountFormatter.string(fromByteCount: free, countStyle: .file)) free. Try Storage Saver or extract fewer files."
         }
+    }
+
+    /// Human message for any error: ArchiveError as-is, common Cocoa/POSIX
+    /// codes in plain words, never "The operation couldn't be completed.
+    /// (NSCocoaErrorDomain error 640.)" style text.
+    static func humanMessage(for error: Error) -> String {
+        if let archiveError = error as? ArchiveError {
+            return archiveError.errorDescription ?? "Something went wrong."
+        }
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain {
+            switch nsError.code {
+            case 640: // NSFileWriteOutOfSpaceError
+                return "Not enough free space on this iPhone. Free up space (Storage Saver helps) and try again."
+            case 257, 513: // read/write no-permission
+                return "HaveIt doesn't have permission to access that file. Pick it again from Files and try again."
+            case 260, 4: // no such file
+                return "That file is no longer there — it may have been moved or deleted. Pick it again."
+            case 516: // file exists
+                return "A file with that name already exists there."
+            case 642: // volume read-only
+                return "That location is read-only, so HaveIt can't write there."
+            case 256, 512: // read/write unknown
+                return "The file couldn't be read or written — it may be damaged or the storage is full."
+            default: break
+            }
+        }
+        if nsError.domain == NSPOSIXErrorDomain {
+            switch nsError.code {
+            case 28: // ENOSPC
+                return "Not enough free space on this iPhone. Free up space (Storage Saver helps) and try again."
+            case 13, 1: // EACCES / EPERM
+                return "HaveIt doesn't have permission to access that file. Pick it again from Files and try again."
+            case 2: // ENOENT
+                return "That file is no longer there — it may have been moved or deleted. Pick it again."
+            case 17: // EEXIST
+                return "A file with that name already exists there."
+            case 30: // EROFS
+                return "That location is read-only, so HaveIt can't write there."
+            case 5: // EIO
+                return "Storage read/write failed — the file may be damaged or the storage is full."
+            default: break
+            }
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error {
+            let under = underlying as NSError
+            if under.domain != nsError.domain || under.code != nsError.code {
+                return humanMessage(for: underlying)
+            }
+        }
+        let description = nsError.localizedDescription
+        return description.isEmpty ? "Something went wrong." : description
+    }
+
+    /// Wrap a file-system error with context; ENOSPC becomes
+    /// .notEnoughSpace, ArchiveErrors pass through untouched.
+    static func ioFailure(_ error: Error, context: String,
+                          needed: Int64 = 0) -> ArchiveError {
+        if let archiveError = error as? ArchiveError { return archiveError }
+        let nsError = error as NSError
+        let outOfSpace = (nsError.domain == NSPOSIXErrorDomain && nsError.code == 28)
+            || (nsError.domain == NSCocoaErrorDomain && nsError.code == 640)
+        if outOfSpace {
+            return .notEnoughSpace(needed: needed, free: ArchiveEngine.freeSpace())
+        }
+        return .io("\(context): \(humanMessage(for: error))")
     }
 }
 
@@ -145,6 +217,13 @@ enum ArchiveEngine {
     static func detectFormat(_ archive: URL) throws -> ArchiveFormat {
         let name = archive.lastPathComponent.lowercased()
         let ext = (name as NSString).pathExtension
+        // Split-archive part (.001/.002/…): even when part 1 sniffs as a
+        // real archive, extracting it alone yields a truncated file.
+        if ext.count == 3, ext.allSatisfy({ $0.isNumber }),
+           let part = Int(ext), part >= 1 {
+            throw ArchiveError.unsupported(
+                "This is part .\(ext) of a split archive, so it can't be extracted on its own. Use Tools → Join parts: pick every part (.001, .002, …), join them into one file, then extract that.")
+        }
         let head = (try? readBytes(archive, offset: 0, count: 8)) ?? Data()
         if head.starts(with: [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]) { return .sevenZ }
         if head.starts(with: [0x52, 0x61, 0x72, 0x21, 0x1A, 0x07]) { return .rar }
@@ -199,13 +278,42 @@ enum ArchiveEngine {
         let format = try detectFormat(archive)
         HaveLog.breadcrumb("list \(archive.lastPathComponent) format=\(format.rawValue) size=\(fileSize(archive))")
         switch format {
-        case .zip: return (format, try ZipEngine.entries(archive).map { $0.archiveEntry })
+        case .zip:
+            let zipEntries = try ZipEngine.entries(archive)
+            // Password supplied + encrypted entries: prove it now (smallest
+            // encrypted entry, full CRC/AES-auth verify) so a wrong password
+            // fails at the prompt, not halfway through extraction. Only a
+            // wrong-password verdict blocks listing; a damaged/unsupported
+            // probe entry is logged and listing still succeeds.
+            if let password, !password.isEmpty,
+               let probe = zipEntries
+                   .filter({ $0.encrypted && !$0.isDirectory
+                             && ($0.method == 0 || $0.method == 8 || $0.method == 99) })
+                   .min(by: { $0.compressedSize < $1.compressedSize }),
+               // Don't decompress a huge entry just to list: past the cap
+               // the password is proven at extraction instead.
+               probe.compressedSize <= 64 * 1024 * 1024 {
+                do {
+                    let handle = try FileHandle(forReadingFrom: archive)
+                    defer { try? handle.close() }
+                    try ZipEngine.verifyEntry(probe, handle: handle,
+                                              password: password,
+                                              control: ExtractControl())
+                } catch let error as ArchiveError {
+                    if case .wrongPassword = error { throw error }
+                    HaveLog.breadcrumb("zip password probe inconclusive: \(error.localizedDescription)")
+                } catch {
+                    HaveLog.breadcrumb("zip password probe inconclusive: \(ArchiveError.humanMessage(for: error))")
+                }
+            }
+            return (format, zipEntries.map { $0.archiveEntry })
         case .tar: return (format, try TarEngine.list(archive))
         case .gzip:
             var name = archive.lastPathComponent
             if name.lowercased().hasSuffix(".gz") { name = String(name.dropLast(3)) }
             return (format, [ArchiveEntry(path: name.isEmpty ? "extracted" : name,
-                                           size: 0, compressedSize: fileSize(archive),
+                                           size: gzipUncompressedSize(archive),
+                                           compressedSize: fileSize(archive),
                                            isDirectory: false, encrypted: false, crc32: 0)])
         case .tarGzip:
             let temp = try GzipEngine.decompressToTemp(archive, control: ExtractControl())
@@ -230,6 +338,45 @@ enum ArchiveEngine {
         }
     }
 
+    /// Uncompressed size from the gzip ISIZE trailer (last 4 bytes).
+    /// Caveat: ISIZE is modulo 2^32 and, for multi-member files, covers
+    /// only the last member — good enough for listing/free-space checks.
+    static func gzipUncompressedSize(_ archive: URL) -> Int64 {
+        let size = fileSize(archive)
+        guard size >= 18,
+              let trailer = try? readBytes(archive, offset: UInt64(size - 8), count: 8),
+              trailer.count == 8 else { return 0 }
+        return Int64(trailer.u32le(4))
+    }
+
+    /// Sum of selected uncompressed sizes when listing is cheap (header
+    /// scan only). Formats whose listing decompresses (TAR.GZ/BZ2/XZ, DEB)
+    /// or whose size is unknown (BZ2) return nil — no pre-check, the
+    /// streaming writers still map ENOSPC to .notEnoughSpace.
+    private static func knownSelectedSize(_ archive: URL, format: ArchiveFormat,
+                                          selected: Set<String>?,
+                                          password: String?,
+                                          destination: URL) -> Int64? {
+        let entries: [ArchiveEntry]?
+        switch format {
+        case .zip: entries = (try? ZipEngine.entries(archive))?.map { $0.archiveEntry }
+        case .tar: entries = try? TarEngine.list(archive)
+        case .iso: entries = try? IsoEngine.list(archive)
+        case .ar: entries = try? ArEngine.list(archive)
+        case .rar: entries = try? RarEngine.list(archive, password: password)
+        case .sevenZ, .xz:
+            entries = try? SevenZipEngine.list(archive, format: format, password: password)
+        case .gzip: return gzipUncompressedSize(archive)
+        case .tarGzip, .tarBzip2, .tarXz, .bzip2, .deb: return nil
+        }
+        guard let entries else { return nil }
+        return saturatingSum(entries.lazy
+            .filter { !$0.isDirectory && $0.size > 0
+                      && isSelected($0.path, in: selected)
+                      && safeDestination(entryPath: $0.path, in: destination) != nil }
+            .map { $0.size })
+    }
+
     /// Extract all (selected == nil) or selected entry paths into destination.
     @discardableResult
     static func extract(_ archive: URL, selected: Set<String>?, into destination: URL,
@@ -237,7 +384,20 @@ enum ArchiveEngine {
                         progress: @escaping Progress) throws -> Int {
         let format = try detectFormat(archive)
         HaveLog.breadcrumb("extract \(archive.lastPathComponent) format=\(format.rawValue) size=\(fileSize(archive)) selected=\(selected?.count.description ?? "all") -> \(destination.lastPathComponent)")
-        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        if let needed = knownSelectedSize(archive, format: format, selected: selected,
+                                          password: password, destination: destination),
+           needed > 0 {
+            let free = freeSpace()
+            if needed > free {
+                throw ArchiveError.notEnoughSpace(needed: needed, free: free)
+            }
+        }
+        do {
+            try FileManager.default.createDirectory(at: destination,
+                                                    withIntermediateDirectories: true)
+        } catch {
+            throw ArchiveError.ioFailure(error, context: "Couldn't create the extraction folder")
+        }
         switch format {
         case .zip:
             return try ZipEngine.extract(archive, selected: selected, into: destination,
@@ -289,15 +449,25 @@ enum ArchiveEngine {
                               progress: @escaping Progress = { _, _ in }) throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("haveit-peek-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let count = try extract(archive, selected: [entry.path], into: dir,
-                                password: password, control: control,
-                                progress: progress)
-        guard count > 0, let target = safeDestination(entryPath: entry.path, in: dir),
-              FileManager.default.fileExists(atPath: target.path) else {
-            throw ArchiveError.corrupt("could not read \(entry.name) from the archive")
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        } catch {
+            throw ArchiveError.ioFailure(error, context: "Couldn't create a temporary folder")
         }
-        return target
+        do {
+            let count = try extract(archive, selected: [entry.path], into: dir,
+                                    password: password, control: control,
+                                    progress: progress)
+            guard count > 0, let target = safeDestination(entryPath: entry.path, in: dir),
+                  FileManager.default.fileExists(atPath: target.path) else {
+                throw ArchiveError.corrupt("could not read \(entry.name) from the archive")
+            }
+            return target
+        } catch {
+            // Never leak the peek temp dir on failure/cancel.
+            try? FileManager.default.removeItem(at: dir)
+            throw error
+        }
     }
 
     // MARK: Shared helpers
@@ -345,7 +515,14 @@ enum ArchiveEngine {
             if part == ".." { return nil }
             components.append(String(part))
         }
-        guard !components.isEmpty, components.first != "__MACOSX" else { return nil }
+        guard !components.isEmpty else { return nil }
+        // __MACOSX folder itself is allowed (some archives keep real files
+        // under it), but AppleDouble metadata (__MACOSX/._*) is refused.
+        for index in components.indices.dropLast()
+        where components[index] == "__MACOSX"
+            && components[index + 1].hasPrefix("._") {
+            return nil
+        }
         var url = destination
         for component in components { url.appendPathComponent(component) }
         let destPath = destination.standardizedFileURL.path
@@ -357,10 +534,18 @@ enum ArchiveEngine {
         guard count >= 0, count <= 256 * 1024 * 1024 else {
             throw ArchiveError.corrupt("unreasonable read size \(count)")
         }
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        try handle.seek(toOffset: offset)
-        return handle.readData(ofLength: count)
+        do {
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            try handle.seek(toOffset: offset)
+            // read(upToCount:) throws on I/O error instead of silently
+            // returning short/empty data like readData(ofLength:).
+            return try handle.read(upToCount: count) ?? Data()
+        } catch let error as ArchiveError {
+            throw error
+        } catch {
+            throw ArchiveError.ioFailure(error, context: "Couldn't read \(url.lastPathComponent)")
+        }
     }
 
     static func fileSize(_ url: URL) -> Int64 {
@@ -382,88 +567,153 @@ enum ArchiveEngine {
 
     static func copyStream(from handle: FileHandle, length: Int64, to destination: URL,
                            control: ExtractControl,
-                           transform: ((Data) -> Data)? = nil,
+                           transform: ((Data) throws -> Data)? = nil,
                            discard: Bool = false,
                            onChunk: (Int64) -> Void = { _ in }) throws -> UInt32 {
         guard length >= 0 else { throw ArchiveError.corrupt("negative entry size") }
+        if !discard, length >= 1024 * 1024 {
+            let free = freeSpace()
+            if length > free {
+                throw ArchiveError.notEnoughSpace(needed: length, free: free)
+            }
+        }
         var out: FileHandle?
-        if !discard {
-            try FileManager.default.createDirectory(
-                at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-            FileManager.default.createFile(atPath: destination.path, contents: Data())
-            out = try FileHandle(forWritingTo: destination)
+        var createdFile = false
+        do {
+            if !discard {
+                try FileManager.default.createDirectory(
+                    at: destination.deletingLastPathComponent(),
+                    withIntermediateDirectories: true)
+                guard FileManager.default.createFile(atPath: destination.path,
+                                                     contents: Data()) else {
+                    throw ArchiveError.io(
+                        "Couldn't create \(destination.lastPathComponent) — the folder may be read-only or the storage is full.")
+                }
+                createdFile = true
+                out = try FileHandle(forWritingTo: destination)
+            }
+            var crc: UInt32 = 0xFFFF_FFFF
+            var remaining = length
+            while remaining > 0 {
+                try control.check()
+                let wanted = Int(min(Int64(256 * 1024), remaining))
+                guard let raw = try handle.read(upToCount: wanted), !raw.isEmpty else {
+                    throw ArchiveError.corrupt("unexpected end of file")
+                }
+                let inputCount = Int64(raw.count)
+                let chunk = try transform?(raw) ?? raw
+                crc = CRC32.update(crc, data: chunk)
+                try out?.write(contentsOf: chunk)
+                remaining -= inputCount
+                onChunk(inputCount)
+            }
+            try out?.close()
+            out = nil
+            return crc ^ 0xFFFF_FFFF
+        } catch {
+            try? out?.close()
+            // Delete the partial file we created/truncated; a pre-existing
+            // file we never touched (folder creation failed) stays.
+            if createdFile { try? FileManager.default.removeItem(at: destination) }
+            throw ArchiveError.ioFailure(
+                error, context: "Couldn't write \(destination.lastPathComponent)",
+                needed: length)
         }
-        defer { try? out?.close() }
-        var crc: UInt32 = 0xFFFF_FFFF
-        var remaining = length
-        while remaining > 0 {
-            try control.check()
-            let wanted = Int(min(Int64(256 * 1024), remaining))
-            var chunk = handle.readData(ofLength: wanted)
-            if chunk.isEmpty { throw ArchiveError.corrupt("unexpected end of file") }
-            if let transform { chunk = transform(chunk) }
-            crc = CRC32.update(crc, data: chunk)
-            try out?.write(contentsOf: chunk)
-            remaining -= Int64(chunk.count)
-            onChunk(Int64(chunk.count))
-        }
-        return crc ^ 0xFFFF_FFFF
     }
 
-    /// Raw-deflate inflate stream; optional pre-transform (ZipCrypto).
+    /// Raw-deflate inflate stream; optional pre-transform (ZipCrypto/AES).
     @discardableResult
     static func inflateStream(from handle: FileHandle, compressedLength: Int64,
                               expectedSize: Int64, to target: URL,
                               control: ExtractControl,
-                              transform: ((Data) -> Data)? = nil,
+                              transform: ((Data) throws -> Data)? = nil,
                               discard: Bool = false) throws -> UInt32 {
         guard compressedLength >= 0 else {
             throw ArchiveError.corrupt("negative compressed size")
         }
+        if !discard, expectedSize >= 1024 * 1024 {
+            let free = freeSpace()
+            if expectedSize > free {
+                throw ArchiveError.notEnoughSpace(needed: expectedSize, free: free)
+            }
+        }
         var out: FileHandle?
-        if !discard {
-            try FileManager.default.createDirectory(
-                at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-            FileManager.default.createFile(atPath: target.path, contents: Data())
-            out = try FileHandle(forWritingTo: target)
-        }
-        defer { try? out?.close() }
-        let spaceCap = freeSpace()
+        var createdFile = false
         var written: Int64 = 0
-        var crc: UInt32 = 0xFFFF_FFFF
-        var writeError: Error?
-        let filter = try OutputFilter(.decompress, using: .zlib) { data in
-            guard let data, !data.isEmpty else { return }
-            do {
-                // Zip-bomb / runaway guard: never write far past the
-                // declared size, and never past free space (jetsam/disk).
-                if expectedSize > 0, written + Int64(data.count) > expectedSize {
-                    throw ArchiveError.corrupt("entry expands past declared size")
+        do {
+            if !discard {
+                try FileManager.default.createDirectory(
+                    at: target.deletingLastPathComponent(),
+                    withIntermediateDirectories: true)
+                guard FileManager.default.createFile(atPath: target.path,
+                                                     contents: Data()) else {
+                    throw ArchiveError.io(
+                        "Couldn't create \(target.lastPathComponent) — the folder may be read-only or the storage is full.")
                 }
-                if expectedSize == 0, written + Int64(data.count) > spaceCap {
-                    throw ArchiveError.corrupt("entry expands past free space (archive bomb?)")
+                createdFile = true
+                out = try FileHandle(forWritingTo: target)
+            }
+            let spaceCap = freeSpace()
+            var crc: UInt32 = 0xFFFF_FFFF
+            var writeError: Error?
+            let filter = try OutputFilter(.decompress, using: .zlib) { data in
+                guard let data, !data.isEmpty, writeError == nil else { return }
+                do {
+                    // Zip-bomb / runaway guard: never write past the
+                    // declared size, and (when writing) never past free
+                    // space. Discard/verify mode writes nothing, so the
+                    // space cap doesn't apply there.
+                    if expectedSize > 0, written + Int64(data.count) > expectedSize {
+                        throw ArchiveError.corrupt("entry expands past declared size")
+                    }
+                    if expectedSize == 0, !discard,
+                       written + Int64(data.count) > spaceCap {
+                        throw ArchiveError.notEnoughSpace(
+                            needed: written + Int64(data.count), free: spaceCap)
+                    }
+                    crc = CRC32.update(crc, data: data)
+                    try out?.write(contentsOf: data)
+                    written += Int64(data.count)
+                } catch { writeError = error }
+            }
+            var remaining = compressedLength
+            while remaining > 0 {
+                try control.check()
+                if let writeError { throw writeError }
+                let wanted = Int(min(Int64(256 * 1024), remaining))
+                guard let raw = try handle.read(upToCount: wanted), !raw.isEmpty else {
+                    throw ArchiveError.corrupt("unexpected end of compressed data")
                 }
-                crc = CRC32.update(crc, data: data)
-                try out?.write(contentsOf: data)
-                written += Int64(data.count)
-            } catch { writeError = error }
+                let inputCount = Int64(raw.count)
+                let chunk = try transform?(raw) ?? raw
+                try filter.write(chunk)
+                remaining -= inputCount
+            }
+            try filter.finalize()
+            if let writeError { throw writeError }
+            if expectedSize > 0, written != expectedSize {
+                throw ArchiveError.corrupt(
+                    "size mismatch (\(written) of \(expectedSize) bytes)")
+            }
+            try out?.close()
+            out = nil
+            return crc ^ 0xFFFF_FFFF
+        } catch {
+            try? out?.close()
+            if createdFile { try? FileManager.default.removeItem(at: target) }
+            // Compression-framework failures mean damaged deflate data, not
+            // an I/O problem — say so instead of blaming the write.
+            let nsError = error as NSError
+            if !(error is ArchiveError),
+               nsError.domain != NSPOSIXErrorDomain,
+               nsError.domain != NSCocoaErrorDomain {
+                throw ArchiveError.corrupt(
+                    "compressed data could not be decompressed (\(ArchiveError.humanMessage(for: error)))")
+            }
+            throw ArchiveError.ioFailure(
+                error, context: "Couldn't write \(target.lastPathComponent)",
+                needed: expectedSize > 0 ? expectedSize : written)
         }
-        var remaining = compressedLength
-        while remaining > 0 {
-            try control.check()
-            let wanted = Int(min(Int64(256 * 1024), remaining))
-            var chunk = handle.readData(ofLength: wanted)
-            if chunk.isEmpty { throw ArchiveError.corrupt("unexpected end of compressed data") }
-            if let transform { chunk = transform(chunk) }
-            try filter.write(chunk)
-            remaining -= Int64(chunk.count)
-        }
-        try filter.finalize()
-        if let writeError { throw writeError }
-        if expectedSize > 0, written != expectedSize {
-            throw ArchiveError.corrupt("size mismatch (\(written) of \(expectedSize) bytes)")
-        }
-        return crc ^ 0xFFFF_FFFF
     }
 }
 

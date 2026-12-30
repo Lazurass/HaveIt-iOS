@@ -8,6 +8,7 @@ struct HaveItApp: App {
     @AppStorage("haveitAppearance") private var appearanceRaw = Appearance.liquidGlass.rawValue
     @StateObject private var recents = RecentStore()
     @State private var incomingArchive: URL?
+    @State private var openError: String?
 
     var body: some Scene {
         WindowGroup {
@@ -23,10 +24,21 @@ struct HaveItApp: App {
                     // Copy off the main thread: a big archive copied inline
                     // freezes the UI and trips the watchdog (looks like a crash).
                     Task.detached(priority: .userInitiated) {
-                        if let imported = try? AppDirs.importToInbox(url) {
+                        do {
+                            let imported = try AppDirs.importToInbox(url)
                             await MainActor.run { incomingArchive = imported }
+                        } catch {
+                            HaveLog.log("open-in import FAILED \(url.lastPathComponent): \(error.localizedDescription)")
+                            await MainActor.run {
+                                openError = "Couldn't open \(url.lastPathComponent): \(error.localizedDescription)"
+                            }
                         }
                     }
+                }
+                .alert("HaveIt", isPresented: .constant(openError != nil)) {
+                    Button("OK") { openError = nil }
+                } message: {
+                    Text(openError ?? "")
                 }
         }
     }

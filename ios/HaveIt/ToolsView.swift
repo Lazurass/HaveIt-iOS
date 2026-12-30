@@ -42,6 +42,7 @@ struct BatchView: View {
     @AppStorage("haveitExtractToFolder") private var extractToFolder = false
     @State private var picking = false
     @State private var lines: [String] = []
+    @State private var errorMessage: String?
     @StateObject private var job = JobState()
     @State private var showingJob = false
 
@@ -76,10 +77,20 @@ struct BatchView: View {
         .navigationBarHidden(true)
         .fileImporter(isPresented: $picking, allowedContentTypes: [.item],
                       allowsMultipleSelection: true) { result in
-            guard case .success(let urls) = result, !urls.isEmpty else { return }
-            runBatch(urls)
+            switch result {
+            case .success(let urls):
+                guard !urls.isEmpty else { return }
+                runBatch(urls)
+            case .failure(let error):
+                if !isPickerCancel(error) {
+                    errorMessage = error.localizedDescription
+                }
+            }
         }
         .sheet(isPresented: $showingJob) { ProgressSheet(job: job) }
+        .alert("Batch Extract", isPresented: .constant(errorMessage != nil)) {
+            Button("OK") { errorMessage = nil }
+        } message: { Text(errorMessage ?? "") }
     }
 
     private func runBatch(_ urls: [URL]) {
@@ -89,15 +100,32 @@ struct BatchView: View {
         let parent = AppDirs.extractRoot(toExtractedFolder: extractToFolder)
         Task {
             let result = await Task.detached(priority: .userInitiated) { () -> BatchExtract.Result in
-                // Import copies off-main so Storage/Delete never touch originals.
-                let imported = urls.compactMap { try? AppDirs.importToInbox($0) }
+                // Import copies off-main so Storage/Delete never touch
+                // originals. Cancel is checked per file during import;
+                // BatchExtract also checks per archive and removes the
+                // partial folder of a failed/cancelled archive.
+                var imported: [URL] = []
+                for url in urls {
+                    if control.cancelled {
+                        return BatchExtract.Result(
+                            lines: ["Cancelled during import after \(imported.count) of \(urls.count)."],
+                            extracted: 0, failed: 0)
+                    }
+                    if let copy = try? AppDirs.importToInbox(url) {
+                        imported.append(copy)
+                    }
+                }
                 return BatchExtract.run(archives: imported, into: parent,
                                         control: control) { fraction, label in
                     Task { @MainActor in job.update(fraction: fraction, label: label) }
                 }
             }.value
             lines = result.lines
-            job.finish(message: "\(result.extracted) extracted, \(result.failed) failed")
+            if control.cancelled {
+                job.fail(ArchiveError.cancelled)
+            } else {
+                job.finish(message: "\(result.extracted) extracted, \(result.failed) failed")
+            }
         }
     }
 }
@@ -138,8 +166,15 @@ struct JoinView: View {
         .navigationBarHidden(true)
         .fileImporter(isPresented: $picking, allowedContentTypes: [.item],
                       allowsMultipleSelection: true) { result in
-            guard case .success(let urls) = result, !urls.isEmpty else { return }
-            runJoin(urls)
+            switch result {
+            case .success(let urls):
+                guard !urls.isEmpty else { return }
+                runJoin(urls)
+            case .failure(let error):
+                if !isPickerCancel(error) {
+                    errorMessage = error.localizedDescription
+                }
+            }
         }
         .sheet(isPresented: $showingJob) { ProgressSheet(job: job) }
         .alert("Join parts", isPresented: .constant(errorMessage != nil)) {
@@ -154,17 +189,43 @@ struct JoinView: View {
         Task {
             do {
                 let joined = try await Task.detached(priority: .userInitiated) {
-                    let imported = urls.compactMap { try? AppDirs.importToInbox($0) }
-                    return try JoinParts.join(parts: imported,
-                                              into: AppDirs.inbox,
-                                              control: control) { fraction, label in
-                        Task { @MainActor in job.update(fraction: fraction, label: label) }
+                    // Import copies first, cancel checked per part.
+                    var imported: [URL] = []
+                    for url in urls {
+                        try control.check()
+                        if let copy = try? AppDirs.importToInbox(url) {
+                            imported.append(copy)
+                        }
+                    }
+                    try control.check()
+                    // Snapshot Inbox so a failed/cancelled join removes
+                    // exactly the partial joined file it created.
+                    let before = Set(((try? FileManager.default
+                        .contentsOfDirectory(at: AppDirs.inbox,
+                                             includingPropertiesForKeys: nil)) ?? [])
+                        .map { $0.path })
+                    do {
+                        return try JoinParts.join(parts: imported,
+                                                  into: AppDirs.inbox,
+                                                  control: control) { fraction, label in
+                            Task { @MainActor in job.update(fraction: fraction, label: label) }
+                        }
+                    } catch {
+                        let after = (try? FileManager.default
+                            .contentsOfDirectory(at: AppDirs.inbox,
+                                                 includingPropertiesForKeys: nil)) ?? []
+                        for url in after where !before.contains(url.path) {
+                            try? FileManager.default.removeItem(at: url)
+                        }
+                        throw error
                     }
                 }.value
                 job.finish(message: "\(joined.lastPathComponent) joined")
                 showingJob = false
                 dismiss()
-                onJoined(joined)
+                // Open the result only after this sheet (and the job
+                // sheet) have finished dismissing.
+                haveDelayed { onJoined(joined) }
             } catch {
                 job.fail(error)
             }
@@ -182,6 +243,7 @@ struct ChecksumView: View {
     @State private var md5 = ""
     @State private var size: Int64 = 0
     @State private var copied = ""
+    @State private var errorMessage: String?
     @StateObject private var job = JobState()
     @State private var showingJob = false
 
@@ -224,10 +286,20 @@ struct ChecksumView: View {
         .navigationBarHidden(true)
         .fileImporter(isPresented: $picking, allowedContentTypes: [.item],
                       allowsMultipleSelection: false) { result in
-            guard case .success(let urls) = result, let url = urls.first else { return }
-            runChecksum(url)
+            switch result {
+            case .success(let urls):
+                guard let url = urls.first else { return }
+                runChecksum(url)
+            case .failure(let error):
+                if !isPickerCancel(error) {
+                    errorMessage = error.localizedDescription
+                }
+            }
         }
         .sheet(isPresented: $showingJob) { ProgressSheet(job: job) }
+        .alert("Checksum", isPresented: .constant(errorMessage != nil)) {
+            Button("OK") { errorMessage = nil }
+        } message: { Text(errorMessage ?? "") }
     }
 
     private func hashRow(_ label: String, _ value: String) -> some View {

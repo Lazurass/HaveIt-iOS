@@ -19,8 +19,13 @@ enum PasswordStore {
             kSecMatchLimit as String: kSecMatchLimitAll,
         ]
         var result: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess
-        else { return [] }
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess else {
+            if status != errSecItemNotFound {
+                HaveLog.log("Keychain read failed OSStatus=\(status)")
+            }
+            return []
+        }
         if let datas = result as? [Data] {
             return datas.compactMap { String(data: $0, encoding: .utf8) }
         }
@@ -33,8 +38,11 @@ enum PasswordStore {
         return []
     }
 
-    static func save(_ password: String) {
-        guard !password.isEmpty, !all().contains(password) else { return }
+    /// Returns true when the password is saved (or already was).
+    @discardableResult
+    static func save(_ password: String) -> Bool {
+        guard !password.isEmpty else { return false }
+        if all().contains(password) { return true }
         let attrs: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -42,17 +50,28 @@ enum PasswordStore {
             kSecValueData as String: Data(password.utf8),
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
         ]
-        SecItemAdd(attrs as CFDictionary, nil)
+        let status = SecItemAdd(attrs as CFDictionary, nil)
+        guard status == errSecSuccess else {
+            HaveLog.log("Keychain save failed OSStatus=\(status)")
+            return false
+        }
         HaveLog.log("saved archive password to Keychain (\(all().count) saved)")
+        return true
     }
 
-    static func clearAll() {
+    @discardableResult
+    static func clearAll() -> Bool {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
         ]
-        SecItemDelete(query as CFDictionary)
+        let status = SecItemDelete(query as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            HaveLog.log("Keychain clear failed OSStatus=\(status)")
+            return false
+        }
         HaveLog.log("cleared saved passwords")
+        return true
     }
 
     static var count: Int { all().count }
@@ -61,32 +80,46 @@ enum PasswordStore {
 // MARK: Checksum
 
 enum Checksum {
-    static func hashes(of url: URL, control: ExtractControl) throws
+    static func hashes(of url: URL, control: ExtractControl,
+                       progress: ArchiveEngine.Progress? = nil) throws
         -> (sha256: String, md5: String, size: Int64) {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        var sha = SHA256()
-        var md5 = Insecure.MD5()
-        var size: Int64 = 0
-        while true {
+        do {
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            let total = ArchiveEngine.fileSize(url)
+            var sha = SHA256()
+            var md5 = Insecure.MD5()
+            var size: Int64 = 0
+            while true {
+                try control.check()
+                guard let chunk = try handle.read(upToCount: 1 << 20),
+                      !chunk.isEmpty else { break }
+                sha.update(data: chunk)
+                md5.update(data: chunk)
+                size += Int64(chunk.count)
+                if let progress, total > 0 {
+                    progress(min(0.99, Double(size) / Double(total)),
+                             "Checksum · \(url.lastPathComponent)")
+                }
+            }
             try control.check()
-            let chunk = handle.readData(ofLength: 1 << 20)
-            if chunk.isEmpty { break }
-            sha.update(data: chunk)
-            md5.update(data: chunk)
-            size += Int64(chunk.count)
+            func hex(_ digest: some Sequence<UInt8>) -> String {
+                digest.map { String(format: "%02x", $0) }.joined()
+            }
+            return (hex(sha.finalize()), hex(md5.finalize()), size)
+        } catch {
+            throw ArchiveError.ioFailure(
+                error, context: "Couldn't read \(url.lastPathComponent)")
         }
-        func hex(_ digest: some Sequence<UInt8>) -> String {
-            digest.map { String(format: "%02x", $0) }.joined()
-        }
-        return (hex(sha.finalize()), hex(md5.finalize()), size)
     }
 }
 
 // MARK: Join split parts (.001/.002/...)
 
 enum JoinParts {
-    /// Sort parts by numeric suffix, verify the sequence, concat stream.
+    /// Sort parts by numeric suffix, verify the sequence (gaps,
+    /// duplicates are surfaced by name), concat stream.
+    /// Partial output is deleted on any failure/cancel.
     static func join(parts: [URL], into directory: URL,
                      control: ExtractControl,
                      progress: @escaping ArchiveEngine.Progress) throws -> URL {
@@ -103,17 +136,38 @@ enum JoinParts {
                 "Pick the split parts (.001, .002, …) — at least two numbered parts.")
         }
         let numbers = sorted.compactMap(partNumber)
+        if Set(numbers).count != numbers.count {
+            let duplicate = numbers.first { n in numbers.filter { $0 == n }.count > 1 } ?? 0
+            throw ArchiveError.corrupt(
+                "Part .\(String(format: "%03d", duplicate)) was picked twice — pick each part once.")
+        }
         guard numbers.first == 1 else {
-            throw ArchiveError.corrupt("First part (.001) is missing.")
+            throw ArchiveError.corrupt(
+                "First part (.001) is missing — the earliest part picked is .\(String(format: "%03d", numbers.first ?? 0)).")
         }
         for (index, number) in numbers.enumerated() where number != index + 1 {
             throw ArchiveError.corrupt(
-                "Part .\(String(format: "%03d", index + 1)) is missing — sequence has a gap.")
+                "Part .\(String(format: "%03d", index + 1)) is missing — the sequence jumps to .\(String(format: "%03d", number)). Pick every part.")
+        }
+        for part in sorted.dropLast() where ArchiveEngine.fileSize(part) == 0 {
+            throw ArchiveError.corrupt(
+                "Part \(part.lastPathComponent) is empty — re-download that part.")
         }
         var baseName = sorted[0].deletingPathExtension().lastPathComponent
         if baseName.isEmpty { baseName = "joined" }
-        try FileManager.default.createDirectory(at: directory,
-                                                withIntermediateDirectories: true)
+        let total = ArchiveEngine.saturatingSum(sorted.map {
+            ArchiveEngine.fileSize($0)
+        })
+        let free = ArchiveEngine.freeSpace()
+        if total > free {
+            throw ArchiveError.notEnoughSpace(needed: total, free: free)
+        }
+        do {
+            try FileManager.default.createDirectory(at: directory,
+                                                    withIntermediateDirectories: true)
+        } catch {
+            throw ArchiveError.ioFailure(error, context: "Couldn't create the join folder")
+        }
         var output = directory.appendingPathComponent(baseName)
         var counter = 1
         while FileManager.default.fileExists(atPath: output.path) {
@@ -123,30 +177,40 @@ enum JoinParts {
                 ext.isEmpty ? "\(stem)-\(counter)" : "\(stem)-\(counter).\(ext)")
             counter += 1
         }
-        FileManager.default.createFile(atPath: output.path, contents: Data())
-        let out = try FileHandle(forWritingTo: output)
-        defer { try? out.close() }
-        let total = max(1, ArchiveEngine.saturatingSum(sorted.map {
-            ArchiveEngine.fileSize($0)
-        }))
-        var done: Int64 = 0
-        for part in sorted {
-            try control.check()
-            progress(Double(done) / Double(total), "Join · \(part.lastPathComponent)")
-            let handle = try FileHandle(forReadingFrom: part)
-            while true {
-                try control.check()
-                let chunk = handle.readData(ofLength: 1 << 20)
-                if chunk.isEmpty { break }
-                try out.write(contentsOf: chunk)
-                done += Int64(chunk.count)
+        var createdFile = false
+        do {
+            guard FileManager.default.createFile(atPath: output.path,
+                                                 contents: Data()) else {
+                throw ArchiveError.io(
+                    "Couldn't create \(output.lastPathComponent) — the folder may be read-only or the storage is full.")
             }
-            try? handle.close()
+            createdFile = true
+            let out = try FileHandle(forWritingTo: output)
+            defer { try? out.close() }
+            var done: Int64 = 0
+            for part in sorted {
+                try control.check()
+                progress(Double(done) / Double(max(1, total)),
+                         "Join · \(part.lastPathComponent)")
+                let handle = try FileHandle(forReadingFrom: part)
+                defer { try? handle.close() }
+                while true {
+                    try control.check()
+                    guard let chunk = try handle.read(upToCount: 1 << 20),
+                          !chunk.isEmpty else { break }
+                    try out.write(contentsOf: chunk)
+                    done += Int64(chunk.count)
+                }
+            }
+            try out.synchronize()
+            HaveLog.log("joined \(sorted.count) parts -> \(output.lastPathComponent) (\(done) bytes)")
+            progress(1, "Done")
+            return output
+        } catch {
+            if createdFile { try? FileManager.default.removeItem(at: output) }
+            throw ArchiveError.ioFailure(
+                error, context: "Couldn't join the parts", needed: total)
         }
-        try out.synchronize()
-        HaveLog.log("joined \(sorted.count) parts -> \(output.lastPathComponent) (\(done) bytes)")
-        progress(1, "Done")
-        return output
     }
 }
 
@@ -159,6 +223,11 @@ enum BatchExtract {
         var failed: Int
     }
 
+    /// Archives are imported to the Inbox here (no-op for Inbox files) so
+    /// import failures are counted and reported per file instead of being
+    /// silently dropped by a caller's compactMap. Each password attempt
+    /// gets a fresh destination folder; a failed attempt's partial output
+    /// is removed before the next password is tried.
     static func run(archives: [URL], into parent: URL,
                     control: ExtractControl,
                     progress: @escaping ArchiveEngine.Progress) -> Result {
@@ -166,48 +235,59 @@ enum BatchExtract {
         var extracted = 0
         var failed = 0
         let savedPasswords = PasswordStore.all()
-        for (index, archive) in archives.enumerated() {
+        for (index, picked) in archives.enumerated() {
             if control.cancelled {
                 lines.append("Cancelled after \(index) of \(archives.count).")
                 break
             }
             let base = Double(index) / Double(max(1, archives.count))
-            progress(base, "Batch \(index + 1)/\(archives.count) · \(archive.lastPathComponent)")
+            progress(base, "Batch \(index + 1)/\(archives.count) · \(picked.lastPathComponent)")
+            let archive: URL
+            do {
+                archive = try AppDirs.importToInbox(picked)
+            } catch {
+                failed += 1
+                lines.append("✗ \(picked.lastPathComponent) — couldn't import: \(ArchiveError.humanMessage(for: error))")
+                continue
+            }
             HaveLog.breadcrumb("batch extract \(archive.lastPathComponent)")
-            let destination = ArchiveEngine.dedupedFolder(
-                ArchiveEngine.baseName(of: archive), in: parent)
             // Try no password, then each saved password.
             var lastError: Error?
             var count: Int?
+            var destination: URL?
             for password in [nil] + savedPasswords.map({ Optional($0) }) {
+                let attemptDestination = ArchiveEngine.dedupedFolder(
+                    ArchiveEngine.baseName(of: archive), in: parent)
                 do {
                     count = try ArchiveEngine.extract(
-                        archive, selected: nil, into: destination,
+                        archive, selected: nil, into: attemptDestination,
                         password: password, control: control) { fraction, label in
                         let overall = base + (fraction ?? 0)
                             / Double(max(1, archives.count))
                         progress(overall, label)
                     }
+                    destination = attemptDestination
                     lastError = nil
                     break
                 } catch let error as ArchiveError {
                     lastError = error
+                    try? FileManager.default.removeItem(at: attemptDestination)
                     if case .cancelled = error { break }
                     if case .encrypted = error { continue }
                     if case .wrongPassword = error { continue }
                     break
                 } catch {
                     lastError = error
+                    try? FileManager.default.removeItem(at: attemptDestination)
                     break
                 }
             }
-            if let count {
+            if let count, let destination {
                 extracted += 1
                 lines.append("✓ \(archive.lastPathComponent) — \(count) files → \(destination.lastPathComponent)")
             } else {
                 failed += 1
-                try? FileManager.default.removeItem(at: destination)
-                lines.append("✗ \(archive.lastPathComponent) — \(lastError?.localizedDescription ?? "failed")")
+                lines.append("✗ \(archive.lastPathComponent) — \(lastError.map { ArchiveError.humanMessage(for: $0) } ?? "failed")")
                 if let archiveError = lastError as? ArchiveError,
                    case .cancelled = archiveError { break }
             }
@@ -223,54 +303,68 @@ enum TarWriter {
     static func writeTar(files: [(url: URL, archivePath: String)], to output: URL,
                          control: ExtractControl,
                          progress: @escaping ArchiveEngine.Progress) throws {
-        FileManager.default.createFile(atPath: output.path, contents: Data())
-        let out = try FileHandle(forWritingTo: output)
-        defer { try? out.close() }
-        let total = max(1, ArchiveEngine.saturatingSum(files.map {
-            ArchiveEngine.fileSize($0.url)
-        }))
-        var done: Int64 = 0
-        for file in files {
-            try control.check()
-            progress(Double(done) / Double(total), "TAR · \(file.archivePath)")
-            let size = ArchiveEngine.fileSize(file.url)
-            done = ArchiveEngine.saturatingAdd(done, size)
-            var name = file.archivePath
-            var prefix = ""
-            if name.utf8.count > 100 {
-                // ustar prefix split at a slash; fall back to GNU longname.
-                if let slash = name.lastIndex(of: "/"),
-                   name[..<slash].utf8.count <= 155,
-                   name[name.index(after: slash)...].utf8.count <= 100 {
-                    prefix = String(name[..<slash])
-                    name = String(name[name.index(after: slash)...])
-                } else {
-                    let longName = Data((file.archivePath + "\0").utf8)
-                    try out.write(contentsOf: header(name: "././@LongLink",
-                                                     size: Int64(longName.count),
-                                                     type: UInt8(ascii: "L"), prefix: ""))
-                    try out.write(contentsOf: longName)
-                    try writePadding(out, size: Int64(longName.count))
-                    name = String(file.archivePath.prefix(100))
-                }
+        var createdFile = false
+        do {
+            guard FileManager.default.createFile(atPath: output.path,
+                                                 contents: Data()) else {
+                throw ArchiveError.io(
+                    "Couldn't create \(output.lastPathComponent) — the folder may be read-only or the storage is full.")
             }
-            try out.write(contentsOf: header(name: name, size: size,
-                                             type: UInt8(ascii: "0"), prefix: prefix))
-            let input = try FileHandle(forReadingFrom: file.url)
-            var remaining = size
-            while remaining > 0 {
+            createdFile = true
+            let out = try FileHandle(forWritingTo: output)
+            defer { try? out.close() }
+            let total = max(1, ArchiveEngine.saturatingSum(files.map {
+                ArchiveEngine.fileSize($0.url)
+            }))
+            var done: Int64 = 0
+            for file in files {
                 try control.check()
-                let chunk = input.readData(
-                    ofLength: Int(min(Int64(256 * 1024), remaining)))
-                if chunk.isEmpty { break }
-                try out.write(contentsOf: chunk)
-                remaining -= Int64(chunk.count)
+                progress(Double(done) / Double(total), "TAR · \(file.archivePath)")
+                let size = ArchiveEngine.fileSize(file.url)
+                done = ArchiveEngine.saturatingAdd(done, size)
+                var name = file.archivePath
+                var prefix = ""
+                if name.utf8.count > 100 {
+                    // ustar prefix split at a slash; fall back to GNU longname.
+                    if let slash = name.lastIndex(of: "/"),
+                       name[..<slash].utf8.count <= 155,
+                       name[name.index(after: slash)...].utf8.count <= 100 {
+                        prefix = String(name[..<slash])
+                        name = String(name[name.index(after: slash)...])
+                    } else {
+                        let longName = Data((file.archivePath + "\0").utf8)
+                        try out.write(contentsOf: header(name: "././@LongLink",
+                                                         size: Int64(longName.count),
+                                                         type: UInt8(ascii: "L"), prefix: ""))
+                        try out.write(contentsOf: longName)
+                        try writePadding(out, size: Int64(longName.count))
+                        name = String(file.archivePath.prefix(100))
+                    }
+                }
+                try out.write(contentsOf: header(name: name, size: size,
+                                                 type: UInt8(ascii: "0"), prefix: prefix))
+                let input = try FileHandle(forReadingFrom: file.url)
+                var remaining = size
+                while remaining > 0 {
+                    try control.check()
+                    guard let chunk = try input.read(
+                            upToCount: Int(min(Int64(256 * 1024), remaining))),
+                          !chunk.isEmpty else {
+                        throw ArchiveError.io(
+                            "\(file.archivePath) changed size while packing — try again.")
+                    }
+                    try out.write(contentsOf: chunk)
+                    remaining -= Int64(chunk.count)
+                }
+                try? input.close()
+                try writePadding(out, size: size)
             }
-            try? input.close()
-            try writePadding(out, size: size)
+            try out.write(contentsOf: Data(count: 1024)) // two zero blocks
+            progress(1, "Done")
+        } catch {
+            if createdFile { try? FileManager.default.removeItem(at: output) }
+            throw ArchiveError.ioFailure(error, context: "Couldn't write the TAR archive")
         }
-        try out.write(contentsOf: Data(count: 1024)) // two zero blocks
-        progress(1, "Done")
     }
 
     private static func writePadding(_ out: FileHandle, size: Int64) throws {
@@ -311,35 +405,48 @@ enum TarWriter {
 enum GzipWriter {
     static func gzip(_ source: URL, to output: URL,
                      control: ExtractControl) throws {
-        FileManager.default.createFile(atPath: output.path, contents: Data())
-        let out = try FileHandle(forWritingTo: output)
-        defer { try? out.close() }
-        try out.write(contentsOf: Data([0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 0xFF]))
-        let input = try FileHandle(forReadingFrom: source)
-        defer { try? input.close() }
-        var crc: UInt32 = 0xFFFF_FFFF
-        var size: Int64 = 0
-        var writeError: Error?
-        let filter = try OutputFilter(.compress, using: .zlib) { data in
-            guard let data, !data.isEmpty else { return }
-            do { try out.write(contentsOf: data) } catch { writeError = error }
+        var createdFile = false
+        do {
+            guard FileManager.default.createFile(atPath: output.path,
+                                                 contents: Data()) else {
+                throw ArchiveError.io(
+                    "Couldn't create \(output.lastPathComponent) — the folder may be read-only or the storage is full.")
+            }
+            createdFile = true
+            let out = try FileHandle(forWritingTo: output)
+            defer { try? out.close() }
+            try out.write(contentsOf: Data([0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 0xFF]))
+            let input = try FileHandle(forReadingFrom: source)
+            defer { try? input.close() }
+            var crc: UInt32 = 0xFFFF_FFFF
+            var size: Int64 = 0
+            var writeError: Error?
+            let filter = try OutputFilter(.compress, using: .zlib) { data in
+                guard let data, !data.isEmpty else { return }
+                do { try out.write(contentsOf: data) }
+                catch { if writeError == nil { writeError = error } }
+            }
+            while true {
+                try control.check()
+                if let writeError { throw writeError }
+                guard let chunk = try input.read(upToCount: 256 * 1024),
+                      !chunk.isEmpty else { break }
+                crc = CRC32.update(crc, data: chunk)
+                size += Int64(chunk.count)
+                try filter.write(chunk)
+            }
+            try filter.finalize()
+            if let writeError { throw writeError }
+            var trailer = Data()
+            let finalCRC = crc ^ 0xFFFF_FFFF
+            for i in 0..<4 { trailer.append(UInt8((finalCRC >> (8 * i)) & 0xFF)) }
+            let isize = UInt32(truncatingIfNeeded: size)
+            for i in 0..<4 { trailer.append(UInt8((isize >> (8 * i)) & 0xFF)) }
+            try out.write(contentsOf: trailer)
+        } catch {
+            if createdFile { try? FileManager.default.removeItem(at: output) }
+            throw ArchiveError.ioFailure(error, context: "Couldn't write the GZIP archive")
         }
-        while true {
-            try control.check()
-            let chunk = input.readData(ofLength: 256 * 1024)
-            if chunk.isEmpty { break }
-            crc = CRC32.update(crc, data: chunk)
-            size += Int64(chunk.count)
-            try filter.write(chunk)
-        }
-        try filter.finalize()
-        if let writeError { throw writeError }
-        var trailer = Data()
-        let finalCRC = crc ^ 0xFFFF_FFFF
-        for i in 0..<4 { trailer.append(UInt8((finalCRC >> (8 * i)) & 0xFF)) }
-        let isize = UInt32(truncatingIfNeeded: size)
-        for i in 0..<4 { trailer.append(UInt8((isize >> (8 * i)) & 0xFF)) }
-        try out.write(contentsOf: trailer)
     }
 }
 
@@ -391,6 +498,7 @@ enum ConvertArchive {
         let packProgress: ArchiveEngine.Progress = { fraction, label in
             progress(0.5 + (fraction ?? 0) * 0.5, label)
         }
+        do {
         switch target {
         case .zip:
             try ZipEngine.writeZip(files: files, to: output,
@@ -407,6 +515,10 @@ enum ConvertArchive {
                                    control: control, progress: packProgress)
             progress(0.9, "Convert · gzipping")
             try GzipWriter.gzip(tarTemp, to: output, control: control)
+        }
+        } catch {
+            try? FileManager.default.removeItem(at: output)
+            throw error
         }
         HaveLog.log("converted \(archive.lastPathComponent) -> \(output.lastPathComponent)")
         progress(1, "Done")

@@ -2,7 +2,7 @@
 
 <h1 align="center">HaveIt</h1>
 
-<p align="center"><b>Extract everything on iPhone.</b><br>
+<p align="center"><b>Extract almost everything on iPhone.</b><br>
 Gimme downloads it. HaveIt hands you what's inside.</p>
 
 <p align="center">
@@ -20,11 +20,14 @@ Gimme downloads it. HaveIt hands you what's inside.</p>
 
 ---
 
-HaveIt is a native iOS extractor that opens **every extractable file
-type** on iPhone — not just ZIP. Pick any archive from Files, browse
-what's inside before extracting, pull out everything or just the files
-you want, and get them handed straight to you. Liquid Glass interface,
-acid-green accent, no accounts, no ads, everything on-device.
+HaveIt is a native iOS extractor for the archive formats iPhone
+usually can't open — ZIP, 7Z, RAR, TAR and friends (full list below),
+not just ZIP. Pick an archive from Files, browse what's inside before
+extracting, pull out everything or just the files you want, and get
+them handed straight to you. Liquid Glass interface, acid-green
+accent, no accounts, no ads, everything on-device. A few formats
+(CAB, ZST, DMG, MSI) aren't supported yet — HaveIt says so honestly
+instead of pretending.
 
 ## Features
 
@@ -32,7 +35,10 @@ acid-green accent, no accounts, no ads, everything on-device.
   it the normal way? HaveIt extracts file-by-file while cleaning the
   already-extracted parts of the archive behind it, so your storage
   never needs to hold the archive and the extracted files at the same
-  time.
+  time. The clean-behind trick is **ZIP-only**; for other formats
+  Storage Saver extracts, then deletes HaveIt's copy of the archive.
+  Either way only HaveIt's imported copy is consumed — your original
+  file outside HaveIt is never touched.
 - **Peek** — open any archive and browse inside it like a folder.
   Preview photos, videos and docs, share a single file out. Only the
   file you open is extracted (to a temp spot), not the whole archive.
@@ -44,8 +50,12 @@ acid-green accent, no accounts, no ads, everything on-device.
   ZipCrypto) and split-into-parts for huge archives.
 - **Doctor** — broken or corrupted archive that nothing else opens?
   Doctor scans it without crashing, rebuilds the ZIP index from local
-  headers, recovers every file that's still readable, verifies CRC /
-  integrity where the format allows, and tells you exactly what's dead.
+  headers, recovers every file that's still readable, and tells you
+  exactly what's dead. Doctor doesn't just trust the headers: it
+  streams through the actual file payloads and verifies CRC /
+  integrity where the format allows (encrypted archives need their
+  password for payload verification), so "healthy" means the data
+  itself checked out, not just the index.
 - **Batch Extract** — pick many archives at once, HaveIt extracts them
   all into their own folders with progress.
 - **Join Split Parts** — merge `.001`, `.002`, … parts back into one
@@ -53,7 +63,8 @@ acid-green accent, no accounts, no ads, everything on-device.
 - **Convert** — turn an archive into ZIP, 7Z or TAR.GZ.
 - **Checksum** — SHA-256 + MD5 of any file, tap to copy.
 - **Saved passwords** — archive passwords can be saved in the Keychain
-  and auto-tried on encrypted archives.
+  (only after one has actually worked) and auto-tried on encrypted
+  archives.
 - **Extract all or selected** — with real progress, cancel, password
   prompt for encrypted archives, free-space check, archive-bomb
   warning, and zip-slip/symlink protection.
@@ -65,6 +76,33 @@ acid-green accent, no accounts, no ads, everything on-device.
 - **Liquid Glass** — real `glassEffect` headers, hero card and tab bar
   on iOS 26+, frosted fallback below that. App color and appearance
   options in Settings.
+
+## What's new in v0.4
+
+UI error-handling pass, no new formats:
+
+- Cancelling a file picker no longer pops an error alert; real picker
+  errors now surface instead of being swallowed (Home, Pack It,
+  Batch, Join, Checksum). "Open in HaveIt" failures alert too.
+- Passwords: saved passwords auto-try on encrypted archives (gated by
+  the Settings toggle), a password is saved to the Keychain only after
+  it successfully extracts/verifies, and a wrong password is cleared
+  instead of being kept and re-tried.
+- Sheet chaining fixed: Peek preview/share, Doctor, password prompt
+  and the Join Parts result present after the previous sheet dismisses
+  instead of being dropped.
+- Cancel works during Pack/Batch/Join imports (checked per file), and
+  partial output (extract folder, pack file/parts, joined file) is
+  cleaned up on failure/cancel.
+- Storage Saver / delete-after-extract only ever consume HaveIt's own
+  Inbox copy; archives opened from Library are imported first.
+- Select mode: Extract is disabled with nothing selected, and
+  All/None applies to the filtered list only.
+- Library rows are whole-row tappable, delete errors surface, and
+  Clear Inbox asks first, prunes Recents and recomputes its size.
+- Crash alert shows once per launch; Crash Logs load async and open
+  scrolled to the newest entry. Home shows import progress. Settings
+  format grid now lists XLSX/PPTX/ODT and TAR.GZ/BZ2/XZ explicitly.
 
 ## Formats
 

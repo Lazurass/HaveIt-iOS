@@ -23,8 +23,33 @@ enum HaveLog {
     }
 
     private static let queue = DispatchQueue(label: "haveit.log")
-    private static var lastBreadcrumb = ""
     private static var installed = false
+    // Last breadcrumb is updated synchronously (lock-protected) so a crash
+    // immediately after breadcrumb() still reports the right operation,
+    // even though the file append itself is throttled/async.
+    private static let breadcrumbLock = NSLock()
+    private static var _lastBreadcrumb = ""
+    private static var lastBreadcrumb: String {
+        breadcrumbLock.lock(); defer { breadcrumbLock.unlock() }
+        return _lastBreadcrumb
+    }
+    // Queue-confined throttle state for breadcrumb file appends.
+    private static var lastBreadcrumbAppendAt = Date.distantPast
+    private static var pendingBreadcrumb: String?
+    private static var breadcrumbFlushScheduled = false
+
+    static var appVersion: String {
+        let info = Bundle.main.infoDictionary
+        let short = info?["CFBundleShortVersionString"] as? String
+        let build = info?["CFBundleVersion"] as? String
+        switch (short, build) {
+        case let (short?, build?) where short != build:
+            return "v\(short) (build \(build))"
+        case let (short?, _): return "v\(short)"
+        case let (_, build?): return "build \(build)"
+        default: return "unknown version"
+        }
+    }
 
     static func install() {
         queue.sync {
@@ -41,7 +66,7 @@ enum HaveLog {
                 signal(sig, haveItSignalHandler)
             }
         }
-        log("HaveIt v0.2 launched")
+        log("HaveIt \(appVersion) launched")
         if crashPending {
             log("Previous session crashed — marker present (see crash block above)")
         }
@@ -52,22 +77,54 @@ enum HaveLog {
     }
 
     /// Breadcrumb = log line + remembered as "last operation" for crashes.
+    /// In-memory copy updates synchronously; file appends are throttled to
+    /// ~10/s (per-entry breadcrumbs in big archives otherwise dominate
+    /// extraction) with the newest pending line flushed after the window.
     static func breadcrumb(_ message: String) {
+        breadcrumbLock.lock()
+        _lastBreadcrumb = message
+        breadcrumbLock.unlock()
         queue.async {
-            lastBreadcrumb = message
-            append(message)
+            let now = Date()
+            if now.timeIntervalSince(lastBreadcrumbAppendAt) >= 0.1 {
+                pendingBreadcrumb = nil
+                lastBreadcrumbAppendAt = now
+                append(message)
+            } else {
+                pendingBreadcrumb = message
+                guard !breadcrumbFlushScheduled else { return }
+                breadcrumbFlushScheduled = true
+                queue.asyncAfter(deadline: .now() + 0.1) {
+                    breadcrumbFlushScheduled = false
+                    if let pending = pendingBreadcrumb {
+                        pendingBreadcrumb = nil
+                        lastBreadcrumbAppendAt = Date()
+                        append(pending)
+                    }
+                }
+            }
         }
     }
 
     static func readLog() -> String {
         queue.sync {
-            (try? String(contentsOf: logURL, encoding: .utf8))
-                ?? "No log yet. Operations and crashes will appear here."
+            if let pending = pendingBreadcrumb {
+                pendingBreadcrumb = nil
+                lastBreadcrumbAppendAt = Date()
+                append(pending)
+            }
+            // Lossy UTF-8: a torn write / crash mid-line must not make the
+            // whole log unreadable.
+            guard let data = try? Data(contentsOf: logURL), !data.isEmpty else {
+                return "No log yet. Operations and crashes will appear here."
+            }
+            return String(decoding: data, as: UTF8.self)
         }
     }
 
     static func clear() {
         queue.sync {
+            pendingBreadcrumb = nil
             try? FileManager.default.removeItem(at: logURL)
             try? FileManager.default.removeItem(at: crashMarkerURL)
             append("Log cleared")
@@ -86,14 +143,16 @@ enum HaveLog {
         return formatter.string(from: Date())
     }
 
-    private static func append(_ message: String) {
+    /// No fsync on the hot path (it made per-entry breadcrumbs crawl);
+    /// only crash blocks synchronize.
+    private static func append(_ message: String, synchronize: Bool = false) {
         let line = "[\(timestamp())] \(message)\n"
         rotateIfNeeded()
         if let handle = try? FileHandle(forWritingTo: logURL) {
             defer { try? handle.close() }
             _ = try? handle.seekToEnd()
             try? handle.write(contentsOf: Data(line.utf8))
-            try? handle.synchronize()
+            if synchronize { try? handle.synchronize() }
         } else {
             try? Data(line.utf8).write(to: logURL)
         }

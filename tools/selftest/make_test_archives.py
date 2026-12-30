@@ -195,3 +195,45 @@ open(os.path.join(out, "empty.bin"), "wb").write(b"")
 # Truncated bz2 (Doctor must report, not crash)
 open(os.path.join(out, "truncated.bz2"), "wb").write(bz2.compress(payload)[:40])
 print("v0.3 fixtures done")
+
+# --- v0.4 error-class fixtures ---
+import gzip as _gzip
+# Real ZIP64 EOCD record+locator (v0.3 prefix-shift bug always failed these)
+_e = bytearray(plain); _eocd = _e.rfind(b"PK\x05\x06")
+_cdsize, _cdoff = struct.unpack_from("<II", _e, _eocd + 12)
+_rec = struct.pack("<IQHHIIQQQQ", 0x06064B50, 44, 45, 45, 0, 0, 3, 3, _cdsize, _cdoff)
+_loc = struct.pack("<IIQI", 0x07064B50, 0, _eocd, 1)
+struct.pack_into("<H", _e, _eocd + 10, 0xFFFF)
+struct.pack_into("<I", _e, _eocd + 12, 0xFFFFFFFF)
+struct.pack_into("<I", _e, _eocd + 16, 0xFFFFFFFF)
+open(os.path.join(out, "zip64eocd.zip"), "wb").write(bytes(_e[:_eocd]) + _rec + _loc + bytes(_e[_eocd:]))
+# Zip-slip + __MACOSX metadata
+with zipfile.ZipFile(os.path.join(out, "slip.zip"), "w") as z:
+    z.writestr("../evil.txt", "evil"); z.writestr("good.txt", "good")
+with zipfile.ZipFile(os.path.join(out, "macosx.zip"), "w") as z:
+    z.writestr("__MACOSX/._hello.txt", "meta"); z.writestr("hello.txt", "hello haveit")
+# Plain TAR + single GZ + unsupported
+with tarfile.open(os.path.join(out, "plain.tar"), "w") as t:
+    d = b"plain tar hello\n" * 20; i = tarfile.TarInfo("p.txt"); i.size = len(d)
+    t.addfile(i, io.BytesIO(d))
+open(os.path.join(out, "single.txt.gz"), "wb").write(_gzip.compress(b"gz hello haveit\n" * 50))
+open(os.path.join(out, "fake.cab"), "wb").write(b"MSCF" + b"\x00" * 100)
+open(os.path.join(out, "fake.zst"), "wb").write(b"\x28\xb5\x2f\xfd" + b"\x00" * 100)
+# CRC-corrupt stored zip
+with zipfile.ZipFile(os.path.join(out, "crcbad.zip"), "w", zipfile.ZIP_STORED) as z:
+    z.writestr("c.txt", "crc content here")
+_b = bytearray(open(os.path.join(out, "crcbad.zip"), "rb").read())
+_b[_b.find(b"crc content")] ^= 0xFF
+open(os.path.join(out, "crcbad.zip"), "wb").write(bytes(_b))
+# ZipCrypto + data descriptor (bit 3): check byte = DOS time high byte
+_name = b"dd.txt"; _plain = b"descriptor secret\n" * 20
+_crc = binascii.crc32(_plain) & 0xFFFFFFFF
+_time = 0x7C00  # high byte 0x7C, differs from CRC high byte usually
+_hdr = bytes(range(11)) + bytes([(_time >> 8) & 0xFF])
+_enc = ZipCrypto(b"hunter2").encrypt(_hdr + _plain)
+_local = struct.pack("<IHHHHHIIIHH", 0x04034B50, 20, 0x0009, 0, _time, 0x21, 0, 0, 0, len(_name), 0) + _name + _enc
+_desc = struct.pack("<IIII", 0x08074B50, _crc, len(_enc), len(_plain))
+_central = struct.pack("<IHHHHHHIIIHHHHHII", 0x02014B50, 20, 20, 0x0009, 0, _time, 0x21, _crc, len(_enc), len(_plain), len(_name), 0, 0, 0, 0, 0, 0) + _name
+_end = struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, 1, 1, len(_central), len(_local) + len(_desc), 0)
+open(os.path.join(out, "enc-descriptor.zip"), "wb").write(_local + _desc + _central + _end)
+print("v0.4 fixtures done")

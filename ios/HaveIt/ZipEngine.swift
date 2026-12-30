@@ -16,6 +16,8 @@ struct ZipEntry {
     var externalAttributes: UInt32
     var aesStrength: Int = 0
     var aesActualMethod: UInt16 = 0
+    /// WinZip AES version: 1 = AE-1 (CRC recorded), 2 = AE-2 (CRC field 0).
+    var aesVersion: UInt16 = 0
     var isDirectory: Bool { name.hasSuffix("/") }
     var encrypted: Bool { flags & 0x0001 != 0 }
     var isSymlink: Bool { (externalAttributes >> 16) & 0o170000 == 0o120000 }
@@ -51,46 +53,119 @@ enum ZipEngine {
         var entryCount = Int(tail.u16le(eocd + 10))
         var directorySize = Int64(tail.u32le(eocd + 12))
         var directoryOffset = Int64(tail.u32le(eocd + 16))
-        if entryCount == 0xFFFF || directoryOffset == 0xFFFF_FFFF
-            || directorySize == 0xFFFF_FFFF {
-            let locatorPos = size - Int64(tailLength) + Int64(eocd) - 20
-            guard locatorPos >= 0,
-                  let locator = try? ArchiveEngine.readBytes(
-                    archive, offset: UInt64(locatorPos), count: 20),
-                  locator.count == 20, locator.u32le(0) == 0x07064B50 else {
-                throw ArchiveError.corrupt("ZIP64 locator missing")
+        let eocdPosition = size - Int64(tailLength) + Int64(eocd)
+        // ZIP64: sentinel fields, or a locator record right before the
+        // EOCD (some writers always emit ZIP64 records). The record +
+        // locator sit between the central directory and the EOCD, so
+        // their size must not be mistaken for a self-extracting prefix.
+        var zip64Overhead: Int64 = 0
+        let needsZip64 = entryCount == 0xFFFF || directoryOffset == 0xFFFF_FFFF
+            || directorySize == 0xFFFF_FFFF
+        let locatorPos = eocdPosition - 20
+        var locator: Data?
+        if locatorPos >= 0,
+           let data = try? ArchiveEngine.readBytes(
+               archive, offset: UInt64(locatorPos), count: 20),
+           data.count == 20, data.u32le(0) == 0x07064B50 {
+            locator = data
+        }
+        if needsZip64, locator == nil {
+            throw ArchiveError.corrupt("ZIP64 locator missing")
+        }
+        if let locator {
+            // The record normally sits at the locator's offset, ending
+            // exactly where the locator begins. In a prefixed
+            // (self-extracting) file that offset is relative to the ZIP
+            // start, so fall back to searching the tail for a record
+            // signature whose size lands exactly on the locator.
+            var recordPos: Int64?
+            var record: Data?
+            if let stated = Int64(exactly: locator.u64le(8)),
+               stated >= 0, stated < locatorPos,
+               let data = try? ArchiveEngine.readBytes(
+                   archive, offset: UInt64(stated), count: 56),
+               data.count == 56, data.u32le(0) == 0x06064B50,
+               let total = Int64(exactly: data.u64le(4)), total >= 44,
+               stated + total + 12 == locatorPos {
+                recordPos = stated
+                record = data
+            } else {
+                var i = eocd - 24
+                while i >= 0 {
+                    if tail.u32le(i) == 0x06064B50, i + 56 <= tail.count {
+                        let pos = size - Int64(tailLength) + Int64(i)
+                        if let total = Int64(exactly: tail.u64le(i + 4)),
+                           total >= 44, pos + total + 12 == locatorPos {
+                            recordPos = pos
+                            record = tail.subdata(in: i..<(i + 56))
+                            break
+                        }
+                    }
+                    i -= 1
+                }
             }
-            let record = try ArchiveEngine.readBytes(
-                archive, offset: locator.u64le(8), count: 56)
-            guard record.count == 56, record.u32le(0) == 0x06064B50 else {
+            if let record, let recordPos {
+                // Int64(exactly:): a bogus ZIP64 field > Int64.max must
+                // be a corrupt-archive error, not an overflow trap.
+                guard let count64 = Int64(exactly: record.u64le(32)),
+                      let size64 = Int64(exactly: record.u64le(40)),
+                      let offset64 = Int64(exactly: record.u64le(48)) else {
+                    throw ArchiveError.corrupt("ZIP64 values out of range")
+                }
+                entryCount = Int(clamping: count64)
+                directorySize = size64
+                directoryOffset = offset64
+                zip64Overhead = eocdPosition - recordPos
+            } else if needsZip64 {
                 throw ArchiveError.corrupt("ZIP64 record missing")
             }
-            // Int64(exactly:): a bogus ZIP64 field > Int64.max must be a
-            // corrupt-archive error, not an overflow trap (beta-6 crash).
-            guard let count64 = Int64(exactly: record.u64le(32)),
-                  let size64 = Int64(exactly: record.u64le(40)),
-                  let offset64 = Int64(exactly: record.u64le(48)) else {
-                throw ArchiveError.corrupt("ZIP64 values out of range")
-            }
-            entryCount = Int(clamping: count64)
-            directorySize = size64
-            directoryOffset = offset64
+            // Else: locator-like bytes but no valid record and no
+            // sentinel fields — not ZIP64, ignore them.
         }
-        // Self-extracting / prefixed ZIPs: central offsets are relative to
-        // the ZIP start, not the file start. Shift by the prefix length.
-        let eocdPosition = size - Int64(tailLength) + Int64(eocd)
-        var prefixShift: Int64 = 0
-        let expectedDirectoryEnd = ArchiveEngine.saturatingAdd(directoryOffset, directorySize)
-        if expectedDirectoryEnd < eocdPosition {
-            prefixShift = eocdPosition - expectedDirectoryEnd
-            directoryOffset = ArchiveEngine.saturatingAdd(directoryOffset, prefixShift)
-        }
+        // Validate ranges before any offset arithmetic on them.
         guard entryCount >= 0, entryCount <= 2_000_000 else {
             throw ArchiveError.corrupt("unreasonable entry count \(entryCount)")
         }
-        guard directoryOffset >= 0, directorySize >= 0,
-              directorySize <= 128 * 1024 * 1024,
-              ArchiveEngine.saturatingAdd(directoryOffset, directorySize) <= size else {
+        if directorySize > 128 * 1024 * 1024 {
+            throw ArchiveError.unsupported(
+                "This ZIP's central directory is too large to list (\(directorySize) bytes) — too many entries for HaveIt.")
+        }
+        guard directoryOffset >= 0, directorySize >= 0 else {
+            throw ArchiveError.corrupt("central directory out of bounds")
+        }
+        // Self-extracting / prefixed ZIPs: central offsets are relative
+        // to the ZIP start, not the file start. The gap between the
+        // directory end and the EOCD (minus any ZIP64 record+locator)
+        // is the candidate prefix — but it can also be trailing records
+        // (digital signature), so only shift when the central signature
+        // validates at the shifted offset.
+        var prefixShift: Int64 = 0
+        let expectedDirectoryEnd = ArchiveEngine.saturatingAdd(
+            directoryOffset, directorySize)
+        let gap = eocdPosition - zip64Overhead - expectedDirectoryEnd
+        if gap < 0 {
+            throw ArchiveError.corrupt(
+                "central directory overlaps the end of the archive")
+        }
+        if gap > 0, directorySize >= 4 {
+            func centralSignature(at offset: Int64) -> Bool {
+                guard offset >= 0, offset + 4 <= size,
+                      let sig = try? ArchiveEngine.readBytes(
+                          archive, offset: UInt64(offset), count: 4)
+                else { return false }
+                return sig.count == 4 && sig.u32le(0) == 0x02014B50
+            }
+            if centralSignature(at: ArchiveEngine.saturatingAdd(
+                directoryOffset, gap)) {
+                prefixShift = gap
+                directoryOffset = ArchiveEngine.saturatingAdd(
+                    directoryOffset, gap)
+            } else if !centralSignature(at: directoryOffset) {
+                throw ArchiveError.corrupt(
+                    "central directory not found at its recorded offset")
+            }
+        }
+        guard ArchiveEngine.saturatingAdd(directoryOffset, directorySize) <= size else {
             throw ArchiveError.corrupt("central directory out of bounds")
         }
         let directory = try ArchiveEngine.readBytes(
@@ -120,6 +195,7 @@ enum ZipEngine {
                 ?? String(data: nameData, encoding: .isoLatin1) ?? ""
             var aesStrength = 0
             var aesActualMethod: UInt16 = 0
+            var aesVersion: UInt16 = 0
             var extraPos = nameStart + nameLength
             let extraEnd = extraPos + extraLength
             while extraPos + 4 <= extraEnd {
@@ -129,6 +205,7 @@ enum ZipEngine {
                 guard fieldStart + fieldSize <= extraEnd else { break }
                 if fieldID == 0x9901, fieldSize >= 7 {
                     // WinZip AES: version(2) "AE"(2) strength(1) method(2)
+                    aesVersion = directory.u16le(fieldStart)
                     aesStrength = Int(directory[directory.startIndex + fieldStart + 4])
                     aesActualMethod = directory.u16le(fieldStart + 5)
                 }
@@ -165,20 +242,27 @@ enum ZipEngine {
             }
             // Validate every untrusted size/offset before it is ever used
             // as a seek target or allocation size.
+            let shiftedLocalOffset = ArchiveEngine.saturatingAdd(
+                localOffset, prefixShift)
             guard compressed >= 0, compressed <= size,
                   uncompressed >= 0, uncompressed <= (Int64(1) << 62),
-                  localOffset >= 0, localOffset < size else {
+                  localOffset >= 0, shiftedLocalOffset >= 0,
+                  shiftedLocalOffset < size else {
                 throw ArchiveError.corrupt("entry \(name) has out-of-range sizes/offsets")
             }
             entries.append(ZipEntry(name: name, method: method, flags: flags, crc32: crc,
                                     compressedSize: compressed,
                                     uncompressedSize: uncompressed,
-                                    localHeaderOffset: ArchiveEngine.saturatingAdd(
-                                        localOffset, prefixShift),
+                                    localHeaderOffset: shiftedLocalOffset,
                                     externalAttributes: externalAttributes,
                                     aesStrength: aesStrength,
-                                    aesActualMethod: aesActualMethod))
+                                    aesActualMethod: aesActualMethod,
+                                    aesVersion: aesVersion))
             pos = nameStart + nameLength + extraLength + commentLength
+        }
+        guard entries.count == entryCount else {
+            throw ArchiveError.corrupt(
+                "central directory lists \(entryCount) entries but only \(entries.count) could be read")
         }
         return entries
     }
@@ -244,6 +328,24 @@ enum ZipEngine {
                               password: password, control: control, discard: true)
     }
 
+    /// Read exactly `count` bytes (fewer only at EOF); read(upToCount:)
+    /// may legally return short reads.
+    private static func readExact(_ handle: FileHandle, count: Int) throws -> Data {
+        var data = Data()
+        while data.count < count {
+            guard let chunk = try handle.read(upToCount: count - data.count),
+                  !chunk.isEmpty else { break }
+            data += chunk
+        }
+        return data
+    }
+
+    private static func readExact(_ handle: FileHandle, at offset: Int64,
+                                  count: Int) throws -> Data {
+        try handle.seek(toOffset: UInt64(offset))
+        return try readExact(handle, count: count)
+    }
+
     private static func extractEntryInner(_ entry: ZipEntry, handle: FileHandle,
                                           to target: URL, password: String?,
                                           control: ExtractControl,
@@ -255,7 +357,7 @@ enum ZipEngine {
             throw ArchiveError.corrupt("entry \(entry.name) points outside the archive")
         }
         try handle.seek(toOffset: UInt64(entry.localHeaderOffset))
-        let local = handle.readData(ofLength: 30)
+        let local = try readExact(handle, count: 30)
         guard local.count == 30, local.u32le(0) == 0x04034B50 else {
             throw ArchiveError.corrupt("bad local header for \(entry.name)")
         }
@@ -273,16 +375,19 @@ enum ZipEngine {
         // parse the local extra field for 0x9901 too.
         var aesStrength = entry.aesStrength
         var aesActualMethod = entry.aesActualMethod
-        if entry.method == 99, aesStrength == 0, extraLength >= 4 {
+        var aesVersion = entry.aesVersion
+        if entry.method == 99, aesStrength == 0 || aesVersion == 0,
+           extraLength >= 4 {
             try handle.seek(toOffset: UInt64(entry.localHeaderOffset + 30
                                              + Int64(nameLength)))
-            let extra = handle.readData(ofLength: extraLength)
+            let extra = try readExact(handle, count: extraLength)
             var pos = 0
             while pos + 4 <= extra.count {
                 let fieldID = extra.u16le(pos)
                 let fieldSize = Int(extra.u16le(pos + 2))
                 guard pos + 4 + fieldSize <= extra.count else { break }
                 if fieldID == 0x9901, fieldSize >= 7 {
+                    aesVersion = extra.u16le(pos + 4)
                     aesStrength = Int(extra[extra.startIndex + pos + 4 + 4])
                     aesActualMethod = extra.u16le(pos + 4 + 5)
                 }
@@ -290,7 +395,7 @@ enum ZipEngine {
             }
         }
 
-        var transform: ((Data) -> Data)?
+        var transform: ((Data) throws -> Data)?
         var aesDecryptor: AesZip.Decryptor?
         var aesAuthOffset: Int64 = -1
         let effectiveMethod = entry.method == 99 ? aesActualMethod : entry.method
@@ -303,11 +408,12 @@ enum ZipEngine {
                 throw ArchiveError.encrypted
             }
             let overhead = Int64(saltLength + 2 + 10)
-            guard dataLength > overhead else {
+            // An empty AES entry is exactly salt + verifier + auth code.
+            guard dataLength >= overhead else {
                 throw ArchiveError.corrupt("truncated AES entry \(entry.name)")
             }
             try handle.seek(toOffset: UInt64(dataOffset))
-            let saltData = handle.readData(ofLength: saltLength + 2)
+            let saltData = try readExact(handle, count: saltLength + 2)
             guard saltData.count == saltLength + 2 else {
                 throw ArchiveError.corrupt("truncated AES salt")
             }
@@ -320,7 +426,7 @@ enum ZipEngine {
             }
             let decryptor = AesZip.Decryptor(keys: keys)
             aesDecryptor = decryptor
-            transform = { (try? decryptor.decrypt($0)) ?? Data() }
+            transform = { try decryptor.decrypt($0) }
             dataOffset += Int64(saltLength + 2)
             dataLength -= overhead
             aesAuthOffset = dataOffset + dataLength
@@ -328,14 +434,18 @@ enum ZipEngine {
             guard let password, !password.isEmpty else { throw ArchiveError.encrypted }
             var cipher = ZipCrypto(password: password)
             try handle.seek(toOffset: UInt64(dataOffset))
-            let header = handle.readData(ofLength: 12)
+            let header = try readExact(handle, count: 12)
             guard header.count == 12 else { throw ArchiveError.corrupt("truncated encryption header") }
             let plain = cipher.decrypt(header)
-            // Check byte: high byte of CRC, or of DOS time when bit 3 is set.
-            let checkByte = UInt8((entry.crc32 >> 24) & 0xFF)
-            let timeByte = UInt8((local.u16le(12) >> 8) & 0xFF)
-            guard plain[plain.startIndex + 11] == checkByte
-                    || plain[plain.startIndex + 11] == timeByte else {
+            // Check byte: high byte of the DOS mod time (local header
+            // offset 10) when flag bit 3 is set (CRC not yet known at
+            // write time), otherwise high byte of the CRC. Compare only
+            // the correct one — accepting either doubles the chance a
+            // wrong password slips through.
+            let checkByte = local.u16le(6) & 0x0008 != 0
+                ? UInt8((local.u16le(10) >> 8) & 0xFF)
+                : UInt8((entry.crc32 >> 24) & 0xFF)
+            guard plain[plain.startIndex + 11] == checkByte else {
                 throw ArchiveError.wrongPassword
             }
             var mutableCipher = cipher
@@ -343,6 +453,10 @@ enum ZipEngine {
             dataOffset += 12
             dataLength -= 12
             guard dataLength >= 0 else { throw ArchiveError.corrupt("bad encrypted entry size") }
+        }
+        if effectiveMethod == 0, dataLength != entry.uncompressedSize {
+            throw ArchiveError.corrupt(
+                "stored entry \(entry.name) size mismatch (\(dataLength) stored, \(entry.uncompressedSize) declared)")
         }
         try handle.seek(toOffset: UInt64(dataOffset))
         let crc: UInt32
@@ -370,14 +484,18 @@ enum ZipEngine {
         }
         if let aesDecryptor, aesAuthOffset >= 0 {
             try handle.seek(toOffset: UInt64(aesAuthOffset))
-            let storedAuth = handle.readData(ofLength: 10)
+            let storedAuth = try readExact(handle, count: 10)
             guard storedAuth.count == 10,
                   [UInt8](storedAuth) == aesDecryptor.authenticationCode() else {
                 throw ArchiveError.corrupt(
                     "AES authentication failed for \(entry.name) — wrong password or damaged file")
             }
         }
-        if entry.crc32 != 0, crc != entry.crc32 {
+        // Verify even when the recorded CRC is 0 (empty/corrupt stored
+        // entries) — except WinZip AE-2, whose CRC field is forced to 0
+        // regardless of content (AES auth code above covers integrity).
+        let isAE2 = entry.method == 99 && aesVersion == 2
+        if !isAE2, crc != entry.crc32 {
             throw ArchiveError.corrupt("CRC mismatch for \(entry.name) — file is damaged")
         }
     }
@@ -386,11 +504,10 @@ enum ZipEngine {
 
     /// Scan for local file headers (PK\x03\x04) ignoring the central
     /// directory. Recovers entries when the directory is missing/damaged.
-    /// Entries whose sizes live only in a data descriptor (flag bit 3 with
-    /// zero sizes in the local header) are reported but marked by size 0;
-    /// extraction of those uses the next header as the data boundary only
-    /// when the method is stored — deflate streams self-terminate, so we
-    /// bound them by the next signature and let inflate verify.
+    /// Entries whose sizes live only in a data descriptor (flag bit 3
+    /// with zero sizes in the local header) are bounded afterwards:
+    /// exact CRC/sizes from the descriptor when it validates, else by
+    /// the next header offset minus a 12-byte descriptor.
     static func scanLocalHeaders(_ archive: URL,
                                  control: ExtractControl = ExtractControl(),
                                  progress: @escaping ArchiveEngine.Progress = { _, _ in })
@@ -398,11 +515,15 @@ enum ZipEngine {
         let size = ArchiveEngine.fileSize(archive)
         let handle = try FileHandle(forReadingFrom: archive)
         defer { try? handle.close() }
-        var found: [ZipEntry] = []
+        var found: [(entry: ZipEntry, dataStart: Int64)] = []
         var offset: Int64 = 0
         let chunkSize = 1 << 20
         var carry = Data()
         var carryBase: Int64 = 0
+        // End of the last known entry's data: signatures inside
+        // compressed data must not become phantom entries, even across
+        // chunk boundaries.
+        var skipUntil: Int64 = 0
         while offset < size {
             try control.check()
             if size > 0 {
@@ -411,11 +532,17 @@ enum ZipEngine {
             // Cap: a file full of fake PK signatures must not OOM the scan.
             if found.count >= 100_000 { break }
             try handle.seek(toOffset: UInt64(offset))
-            let chunk = handle.readData(ofLength: chunkSize)
+            let chunk = try handle.read(upToCount: chunkSize) ?? Data()
             if chunk.isEmpty { break }
             let buffer = carry + chunk
             var i = 0
             while i + 30 <= buffer.count {
+                let absolute = carryBase + Int64(i)
+                if absolute < skipUntil {
+                    i += max(1, Int(min(skipUntil - absolute,
+                                        Int64(buffer.count - i))))
+                    continue
+                }
                 if buffer.u32le(i) == 0x04034B50 {
                     let flags = buffer.u16le(i + 6)
                     let method = buffer.u16le(i + 8)
@@ -427,22 +554,25 @@ enum ZipEngine {
                     if nameLength > 0, nameLength < 4096,
                        i + 30 + nameLength <= buffer.count {
                         let nameData = buffer.subdata(in: (i + 30)..<(i + 30 + nameLength))
-                        if let name = String(data: nameData, encoding: .utf8),
-                           !name.isEmpty,
+                        // Non-UTF-8 names (flag bit 11 clear) fall back
+                        // to Latin-1 instead of dropping the entry.
+                        let name = String(data: nameData, encoding: .utf8)
+                            ?? String(data: nameData, encoding: .isoLatin1) ?? ""
+                        if !name.isEmpty,
                            name.unicodeScalars.allSatisfy({ $0.value >= 0x20 }) {
-                            found.append(ZipEntry(
+                            let dataStart = absolute + 30
+                                + Int64(nameLength + extraLength)
+                            found.append((entry: ZipEntry(
                                 name: name, method: method, flags: flags, crc32: crc,
                                 compressedSize: compressed,
                                 uncompressedSize: uncompressed,
-                                localHeaderOffset: carryBase + Int64(i),
-                                externalAttributes: 0))
-                            // Jump past this entry's data when sizes are known.
+                                localHeaderOffset: absolute,
+                                externalAttributes: 0),
+                                          dataStart: dataStart))
                             if compressed > 0 {
-                                let skip = 30 + nameLength + extraLength
-                                    + Int(clamping: compressed)
-                                i += max(min(skip, buffer.count), 4)
-                                continue
+                                skipUntil = max(skipUntil, dataStart + compressed)
                             }
+                            if found.count >= 100_000 { break }
                         }
                     }
                 }
@@ -454,10 +584,100 @@ enum ZipEngine {
             carryBase = offset + Int64(chunk.count) - Int64(keep)
             offset += Int64(chunk.count)
         }
-        if found.count > 100_000 { found = Array(found.prefix(100_000)) }
-        // De-duplicate by offset, keep order.
+        // De-duplicate by offset (carry overlap re-sees headers), in order.
         var seen = Set<Int64>()
-        return found.filter { seen.insert($0.localHeaderOffset).inserted }
+        var entries = found.filter { seen.insert($0.entry.localHeaderOffset).inserted }
+        entries.sort { $0.entry.localHeaderOffset < $1.entry.localHeaderOffset }
+        // Bound zero-size bit-3 entries: their data runs to a data
+        // descriptor just before the next local header (or EOF/central
+        // directory for the last one).
+        for index in entries.indices {
+            var entry = entries[index].entry
+            let dataStart = entries[index].dataStart
+            guard entry.flags & 0x0008 != 0, entry.compressedSize == 0,
+                  !entry.isDirectory else { continue }
+            let nextOffset = index + 1 < entries.count
+                ? entries[index + 1].entry.localHeaderOffset : size
+            // Search a little past the next header in case it is a
+            // phantom signature inside this entry's data; the
+            // descriptor only counts if its compressed-size field
+            // exactly matches the distance from the data start.
+            let searchLimit = index + 2 < entries.count
+                ? entries[index + 2].entry.localHeaderOffset : size
+            if let descriptor = try findDataDescriptor(
+                handle: handle, dataStart: dataStart, limit: searchLimit,
+                control: control) {
+                entry.crc32 = descriptor.crc
+                entry.compressedSize = descriptor.compressed
+                entry.uncompressedSize = descriptor.uncompressed
+            } else {
+                // No signed descriptor: assume a 12-byte unsigned
+                // descriptor before the next header.
+                let dataEnd = max(dataStart, nextOffset - 12)
+                entry.compressedSize = dataEnd - dataStart
+                if nextOffset - 12 >= dataStart,
+                   let fields = try? readExact(handle, at: nextOffset - 12,
+                                               count: 12),
+                   fields.count == 12,
+                   Int64(fields.u32le(4)) == entry.compressedSize {
+                    // Unsigned descriptor fields validate: exact values.
+                    entry.crc32 = fields.u32le(0)
+                    entry.uncompressedSize = Int64(fields.u32le(8))
+                } else if entry.method == 0 {
+                    entry.uncompressedSize = max(
+                        0, entry.compressedSize - (entry.encrypted ? 12 : 0))
+                }
+            }
+            entries[index].entry = entry
+        }
+        return entries.map { $0.entry }
+    }
+
+    /// Find a signed data descriptor (PK\x07\x08) for a bit-3 entry
+    /// whose compressed-size field matches the data length exactly.
+    private static func findDataDescriptor(handle: FileHandle, dataStart: Int64,
+                                           limit: Int64,
+                                           control: ExtractControl)
+        throws -> (crc: UInt32, compressed: Int64, uncompressed: Int64)? {
+        guard dataStart >= 0, limit >= dataStart + 16 else { return nil }
+        var offset = dataStart
+        var carry = Data()
+        var carryBase = dataStart
+        while offset < limit {
+            try control.check()
+            try handle.seek(toOffset: UInt64(offset))
+            let chunk = try handle.read(
+                upToCount: Int(min(Int64(1 << 20), limit - offset))) ?? Data()
+            if chunk.isEmpty { break }
+            let buffer = carry + chunk
+            var i = 0
+            while i + 16 <= buffer.count {
+                if buffer[buffer.startIndex + i] == 0x50,
+                   buffer.u32le(i) == 0x08074B50 {
+                    let dataLength = carryBase + Int64(i) - dataStart
+                    if dataLength >= 0 {
+                        if Int64(buffer.u32le(i + 8)) == dataLength {
+                            return (crc: buffer.u32le(i + 4),
+                                    compressed: dataLength,
+                                    uncompressed: Int64(buffer.u32le(i + 12)))
+                        }
+                        if i + 24 <= buffer.count,
+                           Int64(exactly: buffer.u64le(i + 8)) == dataLength,
+                           let uncompressed = Int64(exactly: buffer.u64le(i + 16)) {
+                            return (crc: buffer.u32le(i + 4),
+                                    compressed: dataLength,
+                                    uncompressed: uncompressed)
+                        }
+                    }
+                }
+                i += 1
+            }
+            let keep = min(buffer.count, 24)
+            carry = buffer.suffix(keep)
+            carryBase = offset + Int64(chunk.count) - Int64(keep)
+            offset += Int64(chunk.count)
+        }
+        return nil
     }
 
     // MARK: Pack It — write a ZIP (stored/deflate, no password)
@@ -527,13 +747,13 @@ enum ZipEngine {
                 header.append(UInt8((crc >> 24) & 0xFF))
                 try append(cipher.encrypt(Data(header)))
                 while true {
-                    let chunk = tempHandle.readData(ofLength: 256 * 1024)
+                    let chunk = try tempHandle.read(upToCount: 256 * 1024) ?? Data()
                     if chunk.isEmpty { break }
                     try append(cipher.encrypt(chunk))
                 }
             } else {
                 while true {
-                    let chunk = tempHandle.readData(ofLength: 256 * 1024)
+                    let chunk = try tempHandle.read(upToCount: 256 * 1024) ?? Data()
                     if chunk.isEmpty { break }
                     try append(chunk)
                 }
@@ -581,7 +801,7 @@ enum ZipEngine {
         }
         while true {
             try control.check()
-            let chunk = input.readData(ofLength: 256 * 1024)
+            let chunk = try input.read(upToCount: 256 * 1024) ?? Data()
             if chunk.isEmpty { break }
             crc = CRC32.update(crc, data: chunk)
             try filter.write(chunk)
@@ -596,7 +816,7 @@ enum ZipEngine {
             try input.seek(toOffset: 0)
             var copied: Int64 = 0
             while true {
-                let chunk = input.readData(ofLength: 256 * 1024)
+                let chunk = try input.read(upToCount: 256 * 1024) ?? Data()
                 if chunk.isEmpty { break }
                 try out.write(contentsOf: chunk)
                 copied += Int64(chunk.count)

@@ -82,17 +82,20 @@ enum Doctor {
             lines.append("✗ Central directory damaged/missing: \(error.localizedDescription)")
         }
         if control.cancelled { return cancelledReport("ZIP", lines: lines + ["Doctor cancelled."]) }
-        progress(nil, "Doctor · scanning local headers")
-        let scanned = (try? ZipEngine.scanLocalHeaders(
-            archive, control: control, progress: progress)) ?? []
-        if control.cancelled {
-            return cancelledReport("ZIP", lines: lines + ["Doctor cancelled during scan."])
+        // Only scan local headers when the central directory failed:
+        // with a readable directory the scan is slow, and phantom
+        // signatures inside embedded files just confuse the report.
+        var entriesToVerify = centralEntries
+        if !centralOK {
+            progress(nil, "Doctor · scanning local headers")
+            let scanned = (try? ZipEngine.scanLocalHeaders(
+                archive, control: control, progress: progress)) ?? []
+            if control.cancelled {
+                return cancelledReport("ZIP", lines: lines + ["Doctor cancelled during scan."])
+            }
+            lines.append("• Local-header scan found \(scanned.count) entries.")
+            entriesToVerify = scanned
         }
-        lines.append("• Local-header scan found \(scanned.count) entries.")
-        if centralOK, scanned.count != centralEntries.count {
-            lines.append("• Note: scan/central counts differ — extra local headers can be embedded files, not damage.")
-        }
-        let entriesToVerify = centralOK ? centralEntries : scanned
         var good: [ArchiveEntry] = []
         var dead: [String] = []
         var skippedEncrypted = 0
@@ -136,6 +139,20 @@ enum Doctor {
                                         lines: lines + ["Doctor cancelled."],
                                         recoveredEntries: good, cancelled: true)
                 }
+                // A password problem says nothing about file health:
+                // abort the report instead of marking files dead.
+                if case .wrongPassword = error {
+                    return DoctorReport(
+                        format: "ZIP", healthy: false,
+                        lines: lines + ["✗ Wrong password — Doctor stopped; no files were marked dead."],
+                        recoveredEntries: good)
+                }
+                if case .encrypted = error {
+                    return DoctorReport(
+                        format: "ZIP", healthy: false,
+                        lines: lines + ["✗ Password-protected — enter the password first, then run Doctor."],
+                        recoveredEntries: good)
+                }
                 dead.append("\(entry.name) — \(error.localizedDescription)")
             } catch {
                 dead.append("\(entry.name) — \(error.localizedDescription)")
@@ -166,7 +183,9 @@ enum Doctor {
         do {
             progress(nil, "Doctor · testing \(format.rawValue)")
             HaveLog.breadcrumb("doctor 7z test \(archive.lastPathComponent)")
-            let ok = try SevenZipEngine.test(archive, format: format, password: password)
+            let ok = try SevenZipEngine.test(archive, format: format,
+                                             password: password,
+                                             control: control, progress: progress)
             if control.cancelled { return cancelledReport(format.rawValue) }
             let entries = (try? ArchiveEngine.list(archive, password: password).entries) ?? []
             let total = ArchiveEngine.saturatingSum(entries.map { $0.size })
@@ -177,6 +196,7 @@ enum Doctor {
                     : "✗ Integrity test FAILED — archive is damaged. Try extracting; readable files may still come out."],
                 recoveredEntries: ok ? [] : entries)
         } catch let error as ArchiveError {
+            if case .cancelled = error { return cancelledReport(format.rawValue) }
             if case .encrypted = error {
                 return DoctorReport(format: format.rawValue, healthy: false,
                                     lines: ["✗ Password-protected — enter the password first, then run Doctor."],
@@ -204,7 +224,9 @@ enum Doctor {
         do {
             progress(nil, "Doctor · scanning RAR")
             let entries = try RarEngine.list(archive, password: password)
-            let files = entries.filter { !$0.isDirectory }
+            let files = entries.filter {
+                !$0.isDirectory && !RarEngine.isMacMetadata($0.path)
+            }
             let verifyCap: Int64 = 128 * 1024 * 1024
             var verified = 0
             var skippedBig = 0
@@ -227,6 +249,19 @@ enum Doctor {
                     verified += 1
                 } catch let error as ArchiveError {
                     if case .cancelled = error { return cancelledReport("RAR") }
+                    // Password problem, not dead files: abort.
+                    if case .wrongPassword = error {
+                        return DoctorReport(
+                            format: "RAR", healthy: false,
+                            lines: ["✗ Wrong password — Doctor stopped; no files were marked dead."],
+                            recoveredEntries: [])
+                    }
+                    if case .encrypted = error {
+                        return DoctorReport(
+                            format: "RAR", healthy: false,
+                            lines: ["✗ Password-protected — enter the password first, then run Doctor."],
+                            recoveredEntries: [])
+                    }
                     dead.append("\(entry.path) — \(error.localizedDescription)")
                 } catch {
                     dead.append("\(entry.path) — \(error.localizedDescription)")
@@ -244,6 +279,11 @@ enum Doctor {
             if case .encrypted = error {
                 return DoctorReport(format: "RAR", healthy: false,
                                     lines: ["✗ Password-protected — enter the password first, then run Doctor."],
+                                    recoveredEntries: [])
+            }
+            if case .wrongPassword = error {
+                return DoctorReport(format: "RAR", healthy: false,
+                                    lines: ["✗ Wrong password."],
                                     recoveredEntries: [])
             }
             return DoctorReport(format: "RAR", healthy: false,
@@ -368,6 +408,8 @@ enum Doctor {
                 count += 1
             } catch let error as ArchiveError {
                 if case .cancelled = error { throw error }
+                if case .wrongPassword = error { throw error }
+                if case .encrypted = error { throw error }
                 dead += 1
             } catch {
                 dead += 1

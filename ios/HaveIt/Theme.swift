@@ -190,3 +190,29 @@ struct HeaderView: View {
 func byteString(_ bytes: Int64) -> String {
     ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
 }
+
+/// True when a fileImporter failure is just the user cancelling the
+/// picker (CocoaError.userCancelled / NSUserCancelledError 3072).
+/// Cancelling is not an error and must never surface an alert.
+func isPickerCancel(_ error: Error) -> Bool {
+    if let cocoa = error as? CocoaError, cocoa.code == .userCancelled {
+        return true
+    }
+    let nsError = error as NSError
+    return nsError.domain == NSCocoaErrorDomain && nsError.code == 3072
+}
+
+/// Present a chained sheet/alert after the current dismissal finishes.
+/// Presenting in the same tick as a dismiss silently drops the new
+/// presentation, so chained presentations wait 0.45s.
+func haveDelayed(_ action: @escaping () -> Void) {
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: action)
+}
+
+/// True for HaveIt's own imported copy in Inbox. Only that copy may be
+/// consumed/deleted (Storage Saver, delete-after-extract); archives
+/// opened from Library or elsewhere must be imported first.
+func haveIsInInbox(_ url: URL) -> Bool {
+    url.standardizedFileURL.path.hasPrefix(
+        AppDirs.inbox.standardizedFileURL.path + "/")
+}

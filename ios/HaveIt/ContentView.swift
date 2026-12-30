@@ -14,6 +14,10 @@ enum HaveTab: String, CaseIterable {
 }
 
 struct ContentView: View {
+    /// Once per launch, even if ContentView is recreated; the crash
+    /// marker itself stays until the logs are viewed/cleared.
+    private static var crashAlertShownThisLaunch = false
+
     @Binding var incomingArchive: URL?
     @State private var tab: HaveTab = .home
     @State private var openedArchive: URL?
@@ -49,7 +53,10 @@ struct ContentView: View {
             }
         }
         .onAppear {
-            if HaveLog.crashPending { showingCrashAlert = true }
+            if HaveLog.crashPending, !Self.crashAlertShownThisLaunch {
+                Self.crashAlertShownThisLaunch = true
+                showingCrashAlert = true
+            }
         }
         .alert("HaveIt crashed last time", isPresented: $showingCrashAlert) {
             Button("View crash logs") {
@@ -109,6 +116,7 @@ struct HomeView: View {
     @State private var showingJoin = false
     @State private var showingChecksum = false
     @State private var errorMessage: String?
+    @State private var importing = false
 
     var body: some View {
         ScrollView {
@@ -122,14 +130,21 @@ struct HomeView: View {
                     Button {
                         pickingArchive = true
                     } label: {
-                        Text("Pick archive")
-                            .font(.headline)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 16)
-                            .background(accent, in: RoundedRectangle(
-                                cornerRadius: 18, style: .continuous))
-                            .foregroundStyle(.black)
+                        HStack(spacing: 10) {
+                            if importing {
+                                ProgressView().tint(.black)
+                            }
+                            Text(importing ? "Importing…" : "Pick archive")
+                                .font(.headline)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 16)
+                        .background(accent, in: RoundedRectangle(
+                            cornerRadius: 18, style: .continuous))
+                        .foregroundStyle(.black)
                     }
+                    .disabled(importing)
+                    .opacity(importing ? 0.7 : 1)
                     .padding(.top, 6)
                     Button {
                         showingPack = true
@@ -229,19 +244,27 @@ struct HomeView: View {
             switch result {
             case .success(let urls):
                 guard let url = urls.first else { return }
+                importing = true
                 // Copy off the main thread (big archive inline = freeze/watchdog).
                 Task.detached(priority: .userInitiated) {
                     do {
                         let imported = try AppDirs.importToInbox(url)
-                        await MainActor.run { openedArchive = imported }
+                        await MainActor.run {
+                            importing = false
+                            openedArchive = imported
+                        }
                     } catch {
                         await MainActor.run {
+                            importing = false
                             errorMessage = error.localizedDescription
                         }
                     }
                 }
             case .failure(let error):
-                errorMessage = error.localizedDescription
+                // Cancelling the picker is not an error.
+                if !isPickerCancel(error) {
+                    errorMessage = error.localizedDescription
+                }
             }
         }
         .sheet(isPresented: $showingPack) {
@@ -364,6 +387,7 @@ struct LibraryRow: View {
     @Environment(\.haveAccent) private var accent
     @State private var showingContents = false
     @State private var confirmDelete = false
+    @State private var deleteError: String?
 
     private var isArchive: Bool {
         let lower = url.lastPathComponent.lowercased()
@@ -387,13 +411,8 @@ struct LibraryRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            Text(isDirectory ? "DIR" : (url.pathExtension.uppercased().isEmpty
-                                        ? "FILE" : url.pathExtension.uppercased()))
-                .font(.caption2.weight(.black))
-                .frame(width: 46, height: 46)
-                .background(isDirectory ? accent : Color(.tertiarySystemFill),
-                            in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-                .foregroundStyle(isDirectory ? Color.black : Color.primary)
+            // Whole row (badge + name + chevron) is one tap target;
+            // only Share/Delete are separate buttons.
             Button {
                 if isDirectory {
                     showingContents = true
@@ -404,6 +423,13 @@ struct LibraryRow: View {
                 }
             } label: {
                 HStack(spacing: 12) {
+                    Text(isDirectory ? "DIR" : (url.pathExtension.uppercased().isEmpty
+                                                ? "FILE" : url.pathExtension.uppercased()))
+                        .font(.caption2.weight(.black))
+                        .frame(width: 46, height: 46)
+                        .background(isDirectory ? accent : Color(.tertiarySystemFill),
+                                    in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                        .foregroundStyle(isDirectory ? Color.black : Color.primary)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(url.lastPathComponent)
                             .font(.subheadline.weight(.semibold)).lineLimit(1)
@@ -432,10 +458,22 @@ struct LibraryRow: View {
             .accessibilityLabel("Delete")
             .alert("Delete \(url.lastPathComponent)?", isPresented: $confirmDelete) {
                 Button("Delete", role: .destructive) {
-                    try? FileManager.default.removeItem(at: url)
-                    onDelete()
+                    do {
+                        try FileManager.default.removeItem(at: url)
+                        onDelete()
+                    } catch {
+                        // Delay: this runs inside the confirm alert's
+                        // dismissal, same-tick alert would be dropped.
+                        let message = "Couldn't delete \(url.lastPathComponent): \(error.localizedDescription)"
+                        haveDelayed { deleteError = message }
+                    }
                 }
                 Button("Cancel", role: .cancel) {}
+            }
+            .alert("HaveIt", isPresented: .constant(deleteError != nil)) {
+                Button("OK") { deleteError = nil }
+            } message: {
+                Text(deleteError ?? "")
             }
         }
         .padding(13)
@@ -455,6 +493,7 @@ struct FolderContentsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var items: [URL] = []
     @State private var previewURL: URL?
+    @State private var pushedFolder: URL?
 
     private func isDirectory(_ url: URL) -> Bool {
         (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
@@ -470,37 +509,38 @@ struct FolderContentsView: View {
     var body: some View {
         List(items, id: \.path) { url in
             HStack {
-                Image(systemName: isDirectory(url) ? "folder.fill"
-                      : (isArchive(url) ? "archivebox.fill" : "doc.fill"))
+                // Whole row is one tap target; only Share is separate.
                 Button {
-                    if isArchive(url), !isDirectory(url) {
+                    if isDirectory(url) {
+                        pushedFolder = url
+                    } else if isArchive(url) {
                         dismiss()
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                            onOpenArchive(url)
-                        }
-                    } else if !isDirectory(url) {
+                        haveDelayed { onOpenArchive(url) }
+                    } else {
                         previewURL = url
                     }
                 } label: {
-                    VStack(alignment: .leading) {
-                        Text(url.lastPathComponent).lineLimit(1)
-                            .foregroundStyle(.primary)
-                        Text(isDirectory(url) ? "Folder"
-                             : byteString(ArchiveEngine.fileSize(url)))
-                            .font(.caption).foregroundStyle(.secondary)
+                    HStack(spacing: 12) {
+                        Image(systemName: isDirectory(url) ? "folder.fill"
+                              : (isArchive(url) ? "archivebox.fill" : "doc.fill"))
+                        VStack(alignment: .leading) {
+                            Text(url.lastPathComponent).lineLimit(1)
+                                .foregroundStyle(.primary)
+                            Text(isDirectory(url) ? "Folder"
+                                 : byteString(ArchiveEngine.fileSize(url)))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if isDirectory(url) {
+                            Image(systemName: "chevron.right")
+                                .foregroundStyle(.secondary)
+                        }
                     }
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                Spacer()
-                if isDirectory(url) {
-                    NavigationLink {
-                        FolderContentsView(folder: url,
-                                           onOpenArchive: onOpenArchive)
-                    } label: {
-                        Image(systemName: "chevron.right")
-                    }
-                    .accessibilityLabel("Open folder")
-                }
+                .accessibilityLabel(isDirectory(url) ? "Open folder"
+                                    : (isArchive(url) ? "Open archive" : "Preview"))
                 ShareLink(item: url) {
                     Image(systemName: "square.and.arrow.up")
                 }
@@ -509,6 +549,10 @@ struct FolderContentsView: View {
         }
         .navigationTitle(folder.lastPathComponent)
         .navigationBarTitleDisplayMode(.inline)
+        .navigationDestination(item: $pushedFolder) { subfolder in
+            FolderContentsView(folder: subfolder,
+                               onOpenArchive: onOpenArchive)
+        }
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
                 Button("Done") { dismiss() }
@@ -527,6 +571,7 @@ struct FolderContentsView: View {
 // MARK: - Settings
 
 struct SettingsView: View {
+    @EnvironmentObject private var recents: RecentStore
     @AppStorage("haveitAppColor") private var appColorRaw = AppColor.green.rawValue
     @AppStorage("haveitAppearance") private var appearanceRaw = Appearance.liquidGlass.rawValue
     @AppStorage("haveitExtractToFolder") private var extractToFolder = false
@@ -539,18 +584,23 @@ struct SettingsView: View {
 
     private let formats: [(String, String, Bool)] = [
         ("ZIP", "AES + ZipCrypto pw", true), ("7Z", "encrypted", true),
-        ("RAR", "RAR4 + RAR5", true), ("TAR", "gz · bz2 · xz", true),
-        ("ISO", "ISO9660/Joliet", true), ("XZ", "lzma2", true),
-        ("GZ", "gzip", true), ("BZ2", "bzip2", true),
-        ("DEB", "packages", true), ("AR", ".a libraries", true),
-        ("IPA", "apps", true), ("APK", "android", true),
-        ("EPUB", "books", true), ("DOCX", "zip in disguise", true),
+        ("RAR", "RAR4 + RAR5", true), ("TAR", "plain tar", true),
+        ("TAR.GZ", "tar + gzip", true), ("TAR.BZ2", "tar + bzip2", true),
+        ("TAR.XZ", "tar + xz", true), ("ISO", "ISO9660/Joliet", true),
+        ("XZ", "lzma2", true), ("GZ", "gzip", true),
+        ("BZ2", "bzip2", true), ("DEB", "packages", true),
+        ("AR", ".a libraries", true), ("IPA", "apps", true),
+        ("APK", "android", true), ("EPUB", "books", true),
+        ("DOCX", "zip in disguise", true), ("XLSX", "zip in disguise", true),
+        ("PPTX", "zip in disguise", true), ("ODT", "zip in disguise", true),
         ("JAR", "java", true), ("CBZ", "comics", true),
         ("CAB", "not supported", false), ("ZST", "not supported", false),
         ("DMG", "not supported", false), ("MSI", "not supported", false),
     ]
     @State private var inboxSize: Int64 = 0
     @State private var savedPasswordCount = 0
+    @State private var confirmClearInbox = false
+    @State private var settingsError: String?
     @AppStorage("haveitSavePasswords") private var savePasswords = true
 
     var body: some View {
@@ -615,8 +665,8 @@ struct SettingsView: View {
                 }
                 settingRow("Imported copies (Inbox)",
                            byteString(inboxSize) + " · copies of picked archives") {
-                    Button("Clear") {
-                        clearInbox()
+                    Button("Clear", role: .destructive) {
+                        confirmClearInbox = true
                     }
                     .font(.subheadline.weight(.semibold))
                     .disabled(inboxSize == 0)
@@ -653,7 +703,19 @@ struct SettingsView: View {
                             switch phase {
                             case .success(let image):
                                 image.resizable().scaledToFill()
-                            default:
+                            case .failure:
+                                // Load failed (offline etc.): initial badge.
+                                Text("L")
+                                    .font(.headline.weight(.black))
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    .background(accent)
+                                    .foregroundStyle(.black)
+                            case .empty:
+                                // Still loading.
+                                ProgressView()
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    .background(accent.opacity(0.35))
+                            @unknown default:
                                 Text("L")
                                     .font(.headline.weight(.black))
                                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -725,17 +787,28 @@ struct SettingsView: View {
             savedPasswordCount = PasswordStore.count
             if showLogsFlag {
                 showLogsFlag = false
-                showingLogs = true
+                haveDelayed { showingLogs = true }
             }
         }
         .sheet(isPresented: $showingLogs) {
             NavigationStack { LogsView() }
         }
+        .alert("Clear imported copies?", isPresented: $confirmClearInbox) {
+            Button("Clear", role: .destructive) { clearInbox() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Deletes HaveIt's Inbox copies of picked archives (\(byteString(inboxSize))). Extracted files and your originals outside HaveIt are untouched. Recents pointing at cleared copies are removed.")
+        }
+        .alert("HaveIt", isPresented: .constant(settingsError != nil)) {
+            Button("OK") { settingsError = nil }
+        } message: {
+            Text(settingsError ?? "")
+        }
     }
 
     private var versionString: String {
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"]
-            as? String ?? "0.3"
+            as? String ?? "0.4"
         return "HaveIt v\(version)"
     }
 
@@ -759,11 +832,27 @@ struct SettingsView: View {
         Task.detached(priority: .userInitiated) {
             let contents = (try? FileManager.default.contentsOfDirectory(
                 at: inbox, includingPropertiesForKeys: nil)) ?? []
+            var failures = 0
             for url in contents {
-                try? FileManager.default.removeItem(at: url)
+                do {
+                    try FileManager.default.removeItem(at: url)
+                } catch {
+                    failures += 1
+                }
             }
-            HaveLog.log("cleared inbox copies")
-            await MainActor.run { inboxSize = 0 }
+            HaveLog.log("cleared inbox copies (failures=\(failures))")
+            await MainActor.run {
+                // Prune recents that pointed at cleared Inbox copies,
+                // then recompute the real remaining size.
+                for recent in recents.recents
+                where recent.path.hasPrefix(inbox.path + "/") {
+                    recents.remove(recent)
+                }
+                if failures > 0 {
+                    settingsError = "\(failures) imported cop\(failures == 1 ? "y" : "ies") couldn't be deleted."
+                }
+                refreshStorage()
+            }
         }
     }
 
@@ -808,15 +897,35 @@ struct SettingsView: View {
 struct LogsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var logText = ""
+    @State private var loading = true
     @State private var confirmClear = false
 
     var body: some View {
-        ScrollView {
-            Text(logText.isEmpty ? "No log yet." : logText)
-                .font(.system(.caption, design: .monospaced))
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(16)
-                .textSelection(.enabled)
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    if loading {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text("Loading logs…").foregroundStyle(.secondary)
+                        }
+                        .padding(16)
+                    } else {
+                        Text(logText.isEmpty ? "No log yet." : logText)
+                            .font(.system(.caption, design: .monospaced))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(16)
+                            .textSelection(.enabled)
+                    }
+                    Color.clear
+                        .frame(height: 1)
+                        .id("logBottom")
+                }
+            }
+            .onChange(of: logText) { _, _ in
+                // Newest entries are at the end of the file.
+                proxy.scrollTo("logBottom", anchor: .bottom)
+            }
         }
         .navigationTitle("Crash Logs")
         .navigationBarTitleDisplayMode(.inline)
@@ -850,8 +959,17 @@ struct LogsView: View {
     }
 
     private func reload() {
-        // Viewing the logs acknowledges the crash marker.
-        logText = HaveLog.readLog()
-        HaveLog.clearCrashMarker()
+        // Async load: a big log file read on the main thread freezes
+        // the sheet presentation.
+        loading = true
+        Task.detached(priority: .userInitiated) {
+            let text = HaveLog.readLog()
+            await MainActor.run {
+                logText = text
+                loading = false
+                // Viewing the logs acknowledges the crash marker.
+                HaveLog.clearCrashMarker()
+            }
+        }
     }
 }

@@ -22,25 +22,64 @@ enum AppDirs {
 
     /// Copy a picked/opened file into the app-owned Inbox (writable copy —
     /// Storage Saver consumes this copy, never the user's original).
+    /// Reuses an existing Inbox copy only when size AND first/last 64 KB
+    /// match (same name + same size alone reused the wrong file before);
+    /// copies via a temp file + rename so a crash/full disk never leaves
+    /// a truncated archive under the real name.
     static func importToInbox(_ url: URL) throws -> URL {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         if url.path.hasPrefix(inbox.path + "/") { return url }
-        var dest = inbox.appendingPathComponent(url.lastPathComponent)
-        if FileManager.default.fileExists(atPath: dest.path),
-           ArchiveEngine.fileSize(dest) == ArchiveEngine.fileSize(url) {
-            return dest
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw ArchiveError.io(
+                "That file is no longer there — it may have been moved or deleted. Pick it again.")
         }
+        let sourceSize = ArchiveEngine.fileSize(url)
+        func sameContent(_ candidate: URL) -> Bool {
+            guard ArchiveEngine.fileSize(candidate) == sourceSize else { return false }
+            if sourceSize == 0 { return true }
+            let sample = Int(min(Int64(64 * 1024), sourceSize))
+            guard let headA = try? ArchiveEngine.readBytes(url, offset: 0, count: sample),
+                  let headB = try? ArchiveEngine.readBytes(candidate, offset: 0, count: sample),
+                  headA == headB,
+                  let tailA = try? ArchiveEngine.readBytes(
+                      url, offset: UInt64(sourceSize - Int64(sample)), count: sample),
+                  let tailB = try? ArchiveEngine.readBytes(
+                      candidate, offset: UInt64(sourceSize - Int64(sample)), count: sample)
+            else { return false }
+            return tailA == tailB
+        }
+        var dest = inbox.appendingPathComponent(url.lastPathComponent)
         var counter = 1
         while FileManager.default.fileExists(atPath: dest.path) {
+            if sameContent(dest) { return dest }
             let base = (url.lastPathComponent as NSString).deletingPathExtension
             let ext = (url.lastPathComponent as NSString).pathExtension
             dest = inbox.appendingPathComponent(
                 ext.isEmpty ? "\(base)-\(counter)" : "\(base)-\(counter).\(ext)")
             counter += 1
         }
-        HaveLog.breadcrumb("import \(url.lastPathComponent) size=\(ArchiveEngine.fileSize(url))")
-        try FileManager.default.copyItem(at: url, to: dest)
+        let free = ArchiveEngine.freeSpace()
+        if sourceSize > free {
+            throw ArchiveError.notEnoughSpace(needed: sourceSize, free: free)
+        }
+        HaveLog.breadcrumb("import \(url.lastPathComponent) size=\(sourceSize)")
+        let temp = inbox.appendingPathComponent(
+            ".haveit-import-\(UUID().uuidString).tmp")
+        do {
+            try FileManager.default.copyItem(at: url, to: temp)
+            guard ArchiveEngine.fileSize(temp) == sourceSize else {
+                throw ArchiveError.io(
+                    "Importing \(url.lastPathComponent) didn't finish — the copy is incomplete. Try again.")
+            }
+            // Same-volume rename: dest appears complete or not at all.
+            try FileManager.default.moveItem(at: temp, to: dest)
+        } catch {
+            try? FileManager.default.removeItem(at: temp)
+            throw ArchiveError.ioFailure(
+                error, context: "Couldn't import \(url.lastPathComponent)",
+                needed: sourceSize)
+        }
         HaveLog.log("imported \(dest.lastPathComponent)")
         return dest
     }
@@ -67,10 +106,20 @@ final class RecentStore: ObservableObject {
         guard let data = UserDefaults.standard.data(forKey: key),
               let decoded = try? JSONDecoder().decode([RecentArchive].self, from: data)
         else { return }
-        recents = decoded.filter { FileManager.default.fileExists(atPath: $0.path) }
+        recents = decoded
+        if pruneMissing() { save() }
+    }
+
+    /// Drop recents whose files are gone. Returns true when anything changed.
+    @discardableResult
+    private func pruneMissing() -> Bool {
+        let before = recents.count
+        recents = recents.filter { FileManager.default.fileExists(atPath: $0.path) }
+        return recents.count != before
     }
 
     func add(_ url: URL, format: String) {
+        pruneMissing()
         recents.removeAll { $0.path == url.path }
         recents.insert(RecentArchive(path: url.path, name: url.lastPathComponent,
                                      size: ArchiveEngine.fileSize(url),
@@ -105,9 +154,11 @@ final class JobState: ObservableObject {
     @Published var resultMessage: String?
     @Published var errorMessage: String?
     var control = ExtractControl()
+    private var lastUpdateAt = Date.distantPast
 
     func start(_ label: String) {
         control = ExtractControl()
+        lastUpdateAt = .distantPast
         running = true
         fraction = nil
         self.label = label
@@ -115,6 +166,14 @@ final class JobState: ObservableObject {
         errorMessage = nil
     }
     func update(fraction: Double?, label: String) {
+        // Late progress callbacks (queued @MainActor hops) must not
+        // resurrect a finished/failed job's UI.
+        guard running else { return }
+        // Throttle to ~10/s: per-chunk callbacks flood SwiftUI. The final
+        // 100% update always lands.
+        let now = Date()
+        if fraction != 1, now.timeIntervalSince(lastUpdateAt) < 0.1 { return }
+        lastUpdateAt = now
         // Clamp: ProgressView/Int() trap on NaN/inf/out-of-range fractions.
         if let fraction, fraction.isFinite {
             self.fraction = min(1, max(0, fraction))
@@ -133,8 +192,13 @@ final class JobState: ObservableObject {
         if let archiveError = error as? ArchiveError,
            case .cancelled = archiveError {
             errorMessage = "Cancelled."
+            HaveLog.breadcrumb("job cancelled")
         } else {
-            errorMessage = error.localizedDescription
+            // Humanize Cocoa/POSIX errors; breadcrumb keeps the raw detail
+            // in the log for diagnosis.
+            errorMessage = ArchiveError.humanMessage(for: error)
+            HaveLog.breadcrumb(
+                "job failed: \(errorMessage ?? "") [\((error as NSError).domain) \((error as NSError).code)]")
         }
     }
     func cancel() { control.cancel() }

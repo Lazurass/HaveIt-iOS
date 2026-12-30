@@ -5,7 +5,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 echo "== Engine self-test =="
-python3 tools/selftest/make_test_archives.py /tmp/haveit-test
+TEST_DIR=$(mktemp -d /tmp/haveit-test.XXXXXX)
+python3 tools/selftest/make_test_archives.py "$TEST_DIR"
 # Hand list checked against the tree: every pure-Swift engine file the
 # self-test needs, plus stubs for the SPM-backed RAR/7z engines.
 # Derived from the tree: every pure-Swift engine/tool file, excluding
@@ -27,12 +28,12 @@ set +e
 swiftc -O "${SELFTEST_SOURCES[@]}" -o /tmp/haveit-selftest 2>&1 | tee /tmp/haveit-selftest.log
 SELFTEST_STATUS=${PIPESTATUS[0]}
 if [ "$SELFTEST_STATUS" -eq 0 ]; then
-  /tmp/haveit-selftest /tmp/haveit-test 2>&1 | tee -a /tmp/haveit-selftest.log
+  /tmp/haveit-selftest "$TEST_DIR" 2>&1 | tee -a /tmp/haveit-selftest.log
   SELFTEST_STATUS=${PIPESTATUS[0]}
 fi
 set -e
 if [ "$SELFTEST_STATUS" -ne 0 ]; then
-  grep -E "error:|FAIL:|Fatal error|precondition|assert" /tmp/haveit-selftest.log | head -30 | while IFS= read -r line; do
+  { grep -E "error:|FAIL:|Fatal error|precondition|assert" /tmp/haveit-selftest.log || true; } | head -30 | while IFS= read -r line; do
     echo "::error::$line"
   done
   exit "$SELFTEST_STATUS"
@@ -41,7 +42,8 @@ fi
 echo "== Decode app icon =="
 python3 - <<'PY'
 import base64, pathlib
-data = base64.b64decode(pathlib.Path("assets/logo.png.b64").read_bytes())
+data = base64.b64decode(pathlib.Path("assets/logo.png.b64").read_bytes(), validate=False)
+assert data[:8] == bytes([137,80,78,71,13,10,26,10]), "icon is not PNG"
 for target in [
     "ios/HaveIt/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
     "ios/HaveIt/Assets.xcassets/Logo.imageset/logo.png",
@@ -82,15 +84,17 @@ xcodebuild \
 BUILD_STATUS=${PIPESTATUS[0]}
 set -e
 if [ "$BUILD_STATUS" -ne 0 ]; then
-  grep -E "error:|BUILD FAILED|The following build commands failed" \
-    /tmp/haveit-build.log | head -30 | while IFS= read -r line; do
+  { grep -E "error:|BUILD FAILED|The following build commands failed" \
+    /tmp/haveit-build.log || true; } | head -30 | while IFS= read -r line; do
       echo "::error::$line"
     done
   exit "$BUILD_STATUS"
 fi
 
 echo "== Package IPA =="
-APP=$(find DerivedData -name "HaveIt.app" -type d | head -1)
+APP=$(find DerivedData -name "HaveIt.app" -type d | sort | head -1)
+echo "app: $APP"
+/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist" || true
 test -n "$APP"
 rm -rf Payload HaveIt-unsigned.ipa
 mkdir -p Payload

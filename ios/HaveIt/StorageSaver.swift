@@ -22,6 +22,8 @@ enum StorageSaver {
     static func extractZipCleaningBehind(_ archive: URL, into destination: URL,
                                          password: String?, control: ExtractControl,
                                          progress: @escaping ArchiveEngine.Progress) throws -> Int {
+        try FileManager.default.createDirectory(at: destination,
+                                                withIntermediateDirectories: true)
         var entries = try ZipEngine.entries(archive)
             .sorted { $0.localHeaderOffset < $1.localHeaderOffset }
         let totalUncompressed = max(1, ArchiveEngine.saturatingSum(
@@ -35,6 +37,28 @@ enum StorageSaver {
         var cleanedSinceShift: Int64 = 0
         var index = 0
 
+        // Nothing extractable (empty archive, only symlinks/unsafe
+        // paths/directories): create any folders, but never delete the
+        // archive — the user would lose it for zero extracted files.
+        let extractableFiles = entries.filter {
+            !$0.isDirectory && !$0.isSymlink
+                && ArchiveEngine.safeDestination(entryPath: $0.name,
+                                                 in: destination) != nil
+        }
+        guard !extractableFiles.isEmpty else {
+            for entry in entries where entry.isDirectory {
+                if let target = ArchiveEngine.safeDestination(
+                    entryPath: entry.name, in: destination) {
+                    try? FileManager.default.createDirectory(
+                        at: target, withIntermediateDirectories: true)
+                }
+            }
+            HaveLog.log("storage saver: no extractable files in \(archive.lastPathComponent); archive kept")
+            progress(1, "Done — nothing extractable, archive kept")
+            return 0
+        }
+
+        do {
         while index < entries.count {
             try control.check()
             // Extract one batch.
@@ -50,9 +74,9 @@ enum StorageSaver {
                             at: target, withIntermediateDirectories: true)
                     } else {
                         let handle = try FileHandle(forReadingFrom: archive)
+                        defer { try? handle.close() }
                         try ZipEngine.extractEntry(entry, handle: handle, to: target,
                                                    password: password, control: control)
-                        try? handle.close()
                         fileCount += 1
                     }
                 }
@@ -73,8 +97,8 @@ enum StorageSaver {
             if shift > 0, shift <= fileSize, frontier >= 0 {
                 try shiftFileLeft(archive, from: boundary, to: frontier, control: control)
                 let handle = try FileHandle(forWritingTo: archive)
+                defer { try? handle.close() }
                 try handle.truncate(atOffset: UInt64(fileSize - shift))
-                try? handle.close()
                 for j in index..<entries.count {
                     entries[j].localHeaderOffset -= shift
                 }
@@ -83,8 +107,18 @@ enum StorageSaver {
             }
             cleanedSinceShift = 0
         }
-        // Archive fully consumed.
-        try? FileManager.default.removeItem(at: archive)
+        } catch {
+            // The archive is partially consumed at this point; log
+            // exactly how far it got so the loss is never silent.
+            HaveLog.log("storage saver failed on \(archive.lastPathComponent) after extracting \(fileCount) file(s); \(ArchiveEngine.fileSize(archive)) bytes of the archive remain: \(error.localizedDescription)")
+            throw error
+        }
+        // Archive fully consumed — delete it only if files came out.
+        if fileCount > 0 {
+            try? FileManager.default.removeItem(at: archive)
+        } else {
+            HaveLog.log("storage saver: 0 files extracted from \(archive.lastPathComponent); archive kept")
+        }
         progress(1, "Done")
         return fileCount
     }
@@ -103,7 +137,7 @@ enum StorageSaver {
         while readOffset < size {
             try control.check()
             try read.seek(toOffset: UInt64(readOffset))
-            let chunk = read.readData(ofLength: Int(min(Int64(1 << 20), size - readOffset)))
+            let chunk = try read.read(upToCount: Int(min(Int64(1 << 20), size - readOffset))) ?? Data()
             if chunk.isEmpty { break }
             try write.seek(toOffset: UInt64(writeOffset))
             try write.write(contentsOf: chunk)
