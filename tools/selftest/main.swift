@@ -226,8 +226,12 @@ do {
         dir.appendingPathComponent("single.bz2"), selected: nil, into: dest,
         password: nil, control: ExtractControl()) { _, _ in }
     let files = try FileManager.default.contentsOfDirectory(atPath: dest.path)
-    let content = files.first.map { read(dest.appendingPathComponent($0)) } ?? ""
-    check("bz2 extract", count == 1 && content.hasPrefix("bzip2 hello haveit"))
+    // Payload contains bytes 0-255 (invalid UTF-8), so compare as Data.
+    let content = files.first.flatMap {
+        try? Data(contentsOf: dest.appendingPathComponent($0))
+    } ?? Data()
+    check("bz2 extract", count == 1
+        && content.starts(with: Data("bzip2 hello haveit".utf8)))
 } catch { check("bz2 (\(error))", false) }
 
 do {
