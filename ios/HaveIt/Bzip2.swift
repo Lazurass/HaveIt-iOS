@@ -262,7 +262,8 @@ enum Bzip2Engine {
                     i += 1
                 }
             }
-            let crc = crcUpdate(0xFFFF_FFFF, final) ^ 0xFFFF_FFFF
+            // bzip2 block CRC: init 0, no final XOR (unlike zlib CRC-32).
+            let crc = crcUpdate(0, final)
             guard crc == blockCRC else {
                 throw ArchiveError.corrupt("bzip2 block CRC mismatch — file is damaged")
             }
