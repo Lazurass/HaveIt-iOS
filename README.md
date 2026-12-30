@@ -34,18 +34,26 @@ acid-green accent, no accounts, no ads, everything on-device.
   never needs to hold the archive and the extracted files at the same
   time.
 - **Peek** — open any archive and browse inside it like a folder.
-  Preview photos, videos and docs, share a single file out — without
-  extracting anything. Zero extra storage.
+  Preview photos, videos and docs, share a single file out. Only the
+  file you open is extracted (to a temp spot), not the whole archive.
 - **Nested archives** — archive inside an archive? Tap it in Peek and
-  open it right there, browse and extract from it without extracting
-  the outer archive first.
-- **Pack It** — reverse mode: pick files or a folder and create a ZIP
-  or 7Z archive, with an optional password (7Z) and split-into-parts
-  for huge archives.
+  open it right there, browse and extract from it. Only the inner
+  archive entry is pulled to temp, the outer stays untouched.
+- **Pack It** — reverse mode: pick files or a folder and create a ZIP,
+  7Z or TAR.GZ archive, with an optional password (7Z AES, or ZIP
+  ZipCrypto) and split-into-parts for huge archives.
 - **Doctor** — broken or corrupted archive that nothing else opens?
-  Doctor scans it, rebuilds the index, recovers every file that's
-  still readable, verifies CRC checksums and tells you exactly what's
-  dead.
+  Doctor scans it without crashing, rebuilds the ZIP index from local
+  headers, recovers every file that's still readable, verifies CRC /
+  integrity where the format allows, and tells you exactly what's dead.
+- **Batch Extract** — pick many archives at once, HaveIt extracts them
+  all into their own folders with progress.
+- **Join Split Parts** — merge `.001`, `.002`, … parts back into one
+  file and open it.
+- **Convert** — turn an archive into ZIP, 7Z or TAR.GZ.
+- **Checksum** — SHA-256 + MD5 of any file, tap to copy.
+- **Saved passwords** — archive passwords can be saved in the Keychain
+  and auto-tried on encrypted archives.
 - **Extract all or selected** — with real progress, cancel, password
   prompt for encrypted archives, free-space check, archive-bomb
   warning, and zip-slip/symlink protection.
@@ -60,12 +68,15 @@ acid-green accent, no accounts, no ads, everything on-device.
 
 ## Formats
 
-- **Archives** — ZIP, 7Z, RAR / RAR5, TAR, ISO 9660
-- **Compression** — GZIP, XZ
-- **Combined** — TAR.GZ, TGZ, TAR.XZ, TXZ
+- **Archives** — ZIP, 7Z, RAR4 / RAR5, TAR, ISO 9660/Joliet, DEB, AR
+- **Compression** — GZIP, BZIP2, XZ
+- **Combined** — TAR.GZ, TGZ, TAR.BZ2, TBZ2, TAR.XZ, TXZ
 - **Zip family** — IPA, APK, JAR, EPUB, DOCX, XLSX, PPTX, ODT, CBZ
   (they're ZIPs, HaveIt knows)
-- **Passwords** — encrypted ZIP (traditional), 7Z and RAR
+- **Passwords** — encrypted ZIP (WinZip AES + traditional ZipCrypto),
+  7Z and RAR
+- **Not supported yet** — CAB, ZST, DMG, MSI (HaveIt says so honestly
+  instead of pretending)
 
 ## Install
 
@@ -77,7 +88,7 @@ sideload it with AltStore, SideStore, Feather or your signer of choice.
 
 Built with GitHub Actions on macOS runners (XcodeGen project in
 `ios/project.yml`, build logic in `tools/build_ipa.sh`), published as
-`HaveIt-unsigned.ipa` prereleases. The engine self-test in
+`HaveIt-unsigned.ipa` releases. The engine self-test in
 `tools/selftest/` runs in CI against synthetic archives.
 
 ## Sister apps

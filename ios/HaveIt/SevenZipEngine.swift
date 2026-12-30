@@ -77,8 +77,8 @@ enum SevenZipEngine {
         return try items(decoder).map { item in
             let path = (try? item.path().description) ?? ""
             return ArchiveEntry(path: item.isDir && !path.hasSuffix("/") ? path + "/" : path,
-                                size: Int64(item.size),
-                                compressedSize: Int64(item.packSize),
+                                size: Int64(clamping: item.size),
+                                compressedSize: Int64(clamping: item.packSize),
                                 isDirectory: item.isDir,
                                 encrypted: item.encrypted,
                                 crc32: item.crc32)
@@ -139,8 +139,8 @@ enum SevenZipEngine {
         do {
             if let selected {
                 let wanted = all.filter {
-                    selected.contains((try? $0.path().description) ?? "")
-                        || selected.contains(((try? $0.path().description) ?? "") + "/")
+                    ArchiveEngine.isSelected((try? $0.path().description) ?? "",
+                                             in: selected)
                 }
                 let array = try PLzmaSDK.ItemArray(items: wanted)
                 ok = try decoder.extract(items: array,
@@ -166,6 +166,26 @@ enum SevenZipEngine {
         }
         progress(1, "Done")
         return all.filter { !$0.isDir }.count
+    }
+
+    /// Decompress a single-stream XZ file to an exact target path
+    /// (DEB data.tar.xz payload). PLzma names output after the archive,
+    /// so extract to a temp dir and move the produced file into place.
+    static func decompressXz(_ archive: URL, to target: URL) throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("haveit-xz-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let decoder = try openDecoder(archive, format: .xz, password: nil)
+        let ok = try decoder.extract(to: try PLzmaSDK.Path(dir.path))
+        guard ok else { throw ArchiveError.corrupt("XZ extraction failed") }
+        let produced = (try? FileManager.default.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: nil))?.first
+        guard let produced else {
+            throw ArchiveError.corrupt("XZ payload not produced")
+        }
+        try? FileManager.default.removeItem(at: target)
+        try FileManager.default.moveItem(at: produced, to: target)
     }
 
     /// Doctor integrity test. Returns true when every item verifies.

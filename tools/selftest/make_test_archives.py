@@ -145,3 +145,53 @@ record = struct.pack("<IQHHIIQQQQ", 0x06064B50, 44, 45, 45, 0, 0,
 locator = struct.pack("<IIQI", 0x07064B50, 0, eocd, 1)
 open(os.path.join(out, "evil64.zip"), "wb").write(
     bytes(evil[:eocd]) + record + locator + bytes(evil[eocd:]))
+
+# --- v0.3: BZ2 / TAR.BZ2 / AR / DEB / AES-ZIP / random bytes ---
+import bz2, base64
+payload = b"bzip2 hello haveit\n" * 200 + bytes(range(256)) * 20
+open(os.path.join(out, "single.bz2"), "wb").write(bz2.compress(payload, 9))
+with tarfile.open(os.path.join(out, "test.tar.bz2"), "w:bz2") as t:
+    data = b"tar bz2 hello\n" * 50
+    info = tarfile.TarInfo("b.txt"); info.size = len(data)
+    t.addfile(info, io.BytesIO(data))
+
+def ar_member(name, data):
+    header = (name.ljust(16) + "0".ljust(12) + "0".ljust(6) + "0".ljust(6)
+              + "100644".ljust(8) + str(len(data)).ljust(10) + "`\n").encode()
+    return header + data + (b"\n" if len(data) % 2 else b"")
+
+open(os.path.join(out, "lib.a"), "wb").write(
+    b"!<arch>\n" + ar_member("one.txt/", b"ar one\n")
+    + ar_member("two.txt/", b"ar two contents\n"))
+
+def make_deb(path, payload_name, payload_bytes):
+    deb = (b"!<arch>\n" + ar_member("debian-binary", b"2.0\n")
+           + ar_member(payload_name, payload_bytes))
+    open(path, "wb").write(deb)
+
+tar_buf = io.BytesIO()
+with tarfile.open(fileobj=tar_buf, mode="w:gz") as t:
+    data = b"deb hello\n" * 30
+    info = tarfile.TarInfo("usr/share/doc/hello.txt"); info.size = len(data)
+    t.addfile(info, io.BytesIO(data))
+make_deb(os.path.join(out, "pkg.deb"), "data.tar.gz", tar_buf.getvalue())
+
+tar_buf2 = io.BytesIO()
+with tarfile.open(fileobj=tar_buf2, mode="w:bz2") as t:
+    data = b"deb bz2 hello\n" * 30
+    info = tarfile.TarInfo("opt/app.txt"); info.size = len(data)
+    t.addfile(info, io.BytesIO(data))
+make_deb(os.path.join(out, "pkg-bz2.deb"), "data.tar.bz2", tar_buf2.getvalue())
+
+# WinZip AES-256 ZIP, password hunter2, entry aes.txt
+aes_b64 = ("UEsDBDMAAQhjAAAAIQAAAAAANwAAABwCAAAHAAsAYWVzLnR4dAGZBwACAEFFAwgAAAECAwQF"
+           "BgcICQoLDA0OD8/PQluvG6t7hkhI3pvRtEpwLwFAA2T9CwrP5tG2/HAxaH4D0RslbVBL"
+           "AQIzADMAAQhjAAAAIQAAAAAANwAAABwCAAAHAAsAAAAAAAAAAAAAAAAAAABhZXMudHh0AZ"
+           "kHAAIAQUUDCABQSwUGAAAAAAEAAQBAAAAAZwAAAAAA")
+open(os.path.join(out, "aes.zip"), "wb").write(base64.b64decode(aes_b64))
+
+open(os.path.join(out, "random.bin"), "wb").write(os.urandom(4096))
+open(os.path.join(out, "empty.bin"), "wb").write(b"")
+# Truncated bz2 (Doctor must report, not crash)
+open(os.path.join(out, "truncated.bz2"), "wb").write(bz2.compress(payload)[:40])
+print("v0.3 fixtures done")

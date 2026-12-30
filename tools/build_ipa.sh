@@ -8,15 +8,20 @@ echo "== Engine self-test =="
 python3 tools/selftest/make_test_archives.py /tmp/haveit-test
 # Hand list checked against the tree: every pure-Swift engine file the
 # self-test needs, plus stubs for the SPM-backed RAR/7z engines.
-SELFTEST_SOURCES=(
-  ios/HaveIt/Log.swift
-  ios/HaveIt/Engine.swift
-  ios/HaveIt/ZipEngine.swift
-  ios/HaveIt/TarGzipIso.swift
-  ios/HaveIt/StorageSaver.swift
-  tools/selftest/Stubs.swift
-  tools/selftest/main.swift
-)
+# Derived from the tree: every pure-Swift engine/tool file, excluding
+# SwiftUI views and the SPM-backed RAR/7z engines (stubbed).
+SELFTEST_SOURCES=()
+for f in ios/HaveIt/*.swift; do
+  case "$(basename "$f")" in
+    HaveItApp.swift|ContentView.swift|ArchiveDetailView.swift|PackView.swift|ToolsView.swift|Theme.swift|Models.swift|RarEngine.swift|SevenZipEngine.swift)
+      ;;
+    *)
+      SELFTEST_SOURCES+=("$f")
+      ;;
+  esac
+done
+SELFTEST_SOURCES+=(tools/selftest/Stubs.swift tools/selftest/main.swift)
+echo "self-test sources: ${SELFTEST_SOURCES[*]}"
 for f in "${SELFTEST_SOURCES[@]}"; do test -f "$f"; done
 swiftc -O "${SELFTEST_SOURCES[@]}" -o /tmp/haveit-selftest
 /tmp/haveit-selftest /tmp/haveit-test
@@ -34,7 +39,17 @@ print("icon decoded", len(data), "bytes")
 PY
 
 echo "== Generate project =="
-brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+# Prebuilt XcodeGen, pinned — never brew-build it on the Intel pool.
+XCODEGEN_VERSION="2.42.0"
+if ! command -v xcodegen >/dev/null 2>&1; then
+  curl -fsSL -o /tmp/xcodegen.zip \
+    "https://github.com/yonaskolb/XcodeGen/releases/download/${XCODEGEN_VERSION}/xcodegen.zip"
+  rm -rf /tmp/xcodegen-dist
+  mkdir -p /tmp/xcodegen-dist
+  unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen-dist
+  # Keep bin+share together (PRODUCT_NAME breaks if the binary is copied alone).
+  export PATH="/tmp/xcodegen-dist/xcodegen/bin:$PATH"
+fi
 cd ios
 xcodegen generate
 

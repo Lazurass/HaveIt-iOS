@@ -79,6 +79,11 @@ final class RecentStore: ObservableObject {
         save()
     }
 
+    func clearAll() {
+        recents.removeAll()
+        save()
+    }
+
     func remove(_ recent: RecentArchive) {
         recents.removeAll { $0.path == recent.path }
         save()

@@ -54,7 +54,7 @@ enum RarEngine {
                 "could not list RAR contents (\(error.localizedDescription))")
         }
         let wanted = infos.filter {
-            !$0.isDirectory && (selected == nil || selected!.contains($0.filename))
+            !$0.isDirectory && ArchiveEngine.isSelected($0.filename, in: selected)
         }
         // Zip-slip pre-check before extracting anything.
         for info in wanted
@@ -90,6 +90,12 @@ enum RarEngine {
             progress(Double(index) / Double(max(1, wanted.count)), "RAR · \(info.filename)")
             guard let target = ArchiveEngine.safeDestination(entryPath: info.filename,
                                                              in: destination) else { continue }
+            // extractData loads the whole file into memory — refuse
+            // entries big enough to jetsam the app, say so honestly.
+            guard info.uncompressedSize <= 512 * 1024 * 1024 else {
+                throw ArchiveError.unsupported(
+                    "\(info.filename) is over 512 MB; selective RAR extract would load it into memory. Use Extract all instead (streams).")
+            }
             let data: Data
             do {
                 data = try rar.extractData(info)

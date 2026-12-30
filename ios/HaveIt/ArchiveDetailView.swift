@@ -33,6 +33,10 @@ struct ArchiveDetailView: View {
     @State private var confirmBomb: (() -> Void)?
     @State private var doctorReport: DoctorReport?
     @State private var showingDoctor = false
+    @State private var shareURL: URL?
+    @State private var alertMessage: String?
+    @State private var loading = true
+    @AppStorage("haveitSavePasswords") private var savePasswords = true
     @StateObject private var job = JobState()
     @State private var showingJob = false
 
@@ -48,7 +52,16 @@ struct ArchiveDetailView: View {
             Backdrop()
             VStack(spacing: 12) {
                 header
-                if let loadError {
+                if loading, entries.isEmpty, loadError == nil {
+                    VStack(spacing: 14) {
+                        ProgressView().tint(accent)
+                        Text("Opening \(archive.lastPathComponent)…")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 60)
+                    Spacer()
+                } else if let loadError {
                     errorCard(loadError)
                 } else {
                     searchBar
@@ -73,6 +86,16 @@ struct ArchiveDetailView: View {
         .sheet(isPresented: $showingDoctor) {
             doctorSheet
         }
+        .sheet(isPresented: Binding(
+            get: { shareURL != nil },
+            set: { if !$0 { shareURL = nil } })) {
+            if let shareURL {
+                ActivityView(items: [shareURL])
+            }
+        }
+        .alert("HaveIt", isPresented: .constant(alertMessage != nil)) {
+            Button("OK") { alertMessage = nil }
+        } message: { Text(alertMessage ?? "") }
         .alert("Password needed", isPresented: $showingPasswordPrompt) {
             SecureField("Archive password", text: $password)
             Button("Open") { Task { await load() } }
@@ -125,6 +148,49 @@ struct ArchiveDetailView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
+            if needsPassword || encrypted {
+                Button {
+                    showingPasswordPrompt = true
+                } label: {
+                    Image(systemName: "key.fill")
+                        .font(.headline)
+                        .frame(width: 40, height: 40)
+                }
+                .haveCard(cornerRadius: 14)
+                .accessibilityLabel("Enter password")
+            }
+            Menu {
+                Button {
+                    runDoctor()
+                } label: {
+                    Label("Doctor — scan & repair", systemImage: "stethoscope")
+                }
+                Menu {
+                    ForEach(ConvertArchive.Target.allCases) { target in
+                        Button("Convert to \(target.rawValue)") {
+                            runConvert(target)
+                        }
+                    }
+                } label: {
+                    Label("Convert archive", systemImage: "arrow.triangle.2.circlepath")
+                }
+                Button {
+                    runChecksum()
+                } label: {
+                    Label("Checksum (SHA-256)", systemImage: "number.square")
+                }
+                Button {
+                    shareURL = archive
+                } label: {
+                    Label("Share archive file", systemImage: "square.and.arrow.up")
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.headline)
+                    .frame(width: 40, height: 40)
+            }
+            .haveCard(cornerRadius: 14)
+            .accessibilityLabel("More actions")
             Button {
                 runDoctor()
             } label: {
@@ -165,6 +231,18 @@ struct ArchiveDetailView: View {
             Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
             TextField("Search inside archive", text: $search)
                 .autocorrectionDisabled()
+            if selecting {
+                Button(selected.count == filtered.filter({ !$0.isDirectory }).count
+                       && !filtered.isEmpty ? "None" : "All") {
+                    let files = filtered.filter { !$0.isDirectory }
+                    if selected.count == files.count {
+                        selected.removeAll()
+                    } else {
+                        selected = Set(files.map { $0.path })
+                    }
+                }
+                .font(.subheadline.weight(.semibold))
+            }
             Button(selecting ? "Done" : "Select") {
                 selecting.toggle()
                 if !selecting { selected.removeAll() }
@@ -193,7 +271,7 @@ struct ArchiveDetailView: View {
 
     private func entryRow(_ entry: ArchiveEntry) -> some View {
         HStack(spacing: 12) {
-            if selecting, !entry.isDirectory {
+            if selecting {
                 Button {
                     if selected.contains(entry.path) {
                         selected.remove(entry.path)
@@ -241,7 +319,7 @@ struct ArchiveDetailView: View {
         .haveCard(cornerRadius: 16)
         .contentShape(Rectangle())
         .onTapGesture {
-            if selecting, !entry.isDirectory {
+            if selecting {
                 if selected.contains(entry.path) {
                     selected.remove(entry.path)
                 } else {
@@ -312,7 +390,11 @@ struct ArchiveDetailView: View {
                         ForEach(Array(report.lines.enumerated()), id: \.offset) { _, line in
                             Text(line).font(.subheadline)
                         }
-                        if !report.recoveredEntries.isEmpty {
+                        ShareLink(item: report.lines.joined(separator: "\n")) {
+                            Label("Share Doctor report", systemImage: "square.and.arrow.up")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        if !report.healthy, !report.recoveredEntries.isEmpty {
                             Button {
                                 showingDoctor = false
                                 runRecover()
@@ -348,17 +430,44 @@ struct ArchiveDetailView: View {
     // MARK: Actions
 
     private func load() async {
+        loading = true
+        defer { loading = false }
         let url = archive
-        let pass = password.isEmpty ? nil : password
+        var pass = password.isEmpty ? nil : password
         do {
-            let result = try await Task.detached(priority: .userInitiated) {
-                try ArchiveEngine.list(url, password: pass)
-            }.value
+            var result: (format: ArchiveFormat, entries: [ArchiveEntry])
+            do {
+                result = try await Task.detached(priority: .userInitiated) {
+                    try ArchiveEngine.list(url, password: pass)
+                }.value
+            } catch let error as ArchiveError {
+                // Encrypted + no password typed: auto-try saved passwords.
+                var recovered: (format: ArchiveFormat, entries: [ArchiveEntry])?
+                if pass == nil, case .encrypted = error {
+                    for saved in PasswordStore.all() {
+                        if let attempt = try? await Task.detached(priority: .userInitiated, operation: {
+                            try ArchiveEngine.list(url, password: saved)
+                        }).value {
+                            recovered = attempt
+                            pass = saved
+                            password = saved
+                            HaveLog.log("saved password opened \(url.lastPathComponent)")
+                            break
+                        }
+                    }
+                }
+                guard let recovered else { throw error }
+                result = recovered
+            }
+            if let pass, savePasswords {
+                PasswordStore.save(pass)
+            }
             format = result.format
             entries = result.entries
             HaveLog.log("listed \(url.lastPathComponent): \(result.entries.count) entries, total \(ArchiveEngine.saturatingSum(result.entries.map { $0.size })) bytes")
             loadError = nil
             needsPassword = result.entries.contains { $0.encrypted } && pass == nil
+            if pass != nil { needsPassword = false }
             if depth == 0 {
                 recents.add(url, format: result.format.rawValue)
             }
@@ -385,19 +494,20 @@ struct ArchiveDetailView: View {
     private func isArchiveName(_ name: String) -> Bool {
         let lower = name.lowercased()
         return [".zip", ".7z", ".rar", ".tar", ".tgz", ".tar.gz", ".tar.xz",
-                ".xz", ".gz", ".iso", ".ipa", ".apk", ".jar", ".epub", ".docx"]
+                ".tar.bz2", ".tbz2", ".xz", ".gz", ".bz2", ".iso", ".ipa",
+                ".apk", ".jar", ".epub", ".docx", ".xlsx", ".pptx", ".odt",
+                ".cbz", ".deb", ".ar"]
             .contains { lower.hasSuffix($0) }
     }
 
     private func peek(_ entry: ArchiveEntry) {
         if isArchiveName(entry.name) {
             guard depth < 5 else {
-                loadError = "Nested archive limit reached (5 levels) — extract this one first."
+                alertMessage = "Nested archive limit reached (5 levels) — extract this one first."
                 return
             }
-            // Bomb protection: refuse absurd inner archives.
             if bombWarning, entry.size > ArchiveEngine.freeSpace() {
-                loadError = "Inner archive is bigger than your free space."
+                alertMessage = "Inner archive is bigger than your free space."
                 return
             }
         }
@@ -405,10 +515,14 @@ struct ArchiveDetailView: View {
         let pass = password.isEmpty ? nil : password
         job.start("Opening \(entry.name)…")
         showingJob = true
+        let control = job.control
         Task {
             do {
                 let temp = try await Task.detached(priority: .userInitiated) {
-                    try ArchiveEngine.extractSingle(url, entry: entry, password: pass)
+                    try ArchiveEngine.extractSingle(url, entry: entry, password: pass,
+                                                    control: control) { fraction, label in
+                        Task { @MainActor in job.update(fraction: fraction, label: label) }
+                    }
                 }.value
                 job.finish(message: entry.name)
                 showingJob = false
@@ -428,14 +542,18 @@ struct ArchiveDetailView: View {
         let pass = password.isEmpty ? nil : password
         job.start("Preparing \(entry.name)…")
         showingJob = true
+        let control = job.control
         Task {
             do {
                 let temp = try await Task.detached(priority: .userInitiated) {
-                    try ArchiveEngine.extractSingle(url, entry: entry, password: pass)
+                    try ArchiveEngine.extractSingle(url, entry: entry, password: pass,
+                                                    control: control) { fraction, label in
+                        Task { @MainActor in job.update(fraction: fraction, label: label) }
+                    }
                 }.value
                 job.finish(message: entry.name)
                 showingJob = false
-                previewURL = temp
+                shareURL = temp
             } catch {
                 job.fail(error)
             }
@@ -462,7 +580,7 @@ struct ArchiveDetailView: View {
             in: AppDirs.extractRoot(toExtractedFolder: extractToFolder))
         let needed = selected == nil ? totalSize
             : ArchiveEngine.saturatingSum(
-                entries.filter { selected!.contains($0.path) }.map { $0.size })
+                entries.filter { ArchiveEngine.isSelected($0.path, in: selected) }.map { $0.size })
         let free = ArchiveEngine.freeSpace()
         let isZip = format == .zip
         if !storageSaver || !isZip {
@@ -500,13 +618,23 @@ struct ArchiveDetailView: View {
                 }.value
                 HaveLog.log("extract DONE \(url.lastPathComponent): \(count) files -> \(destination.lastPathComponent)")
                 job.finish(message: "\(count) files extracted to \(destination.lastPathComponent)")
-                if storageSaver, isZip {
+                if (storageSaver && isZip) || deleteAfterExtract {
                     recents.remove(RecentArchive(path: url.path, name: "",
                                                  size: 0, format: "", date: Date()))
                 }
             } catch {
                 HaveLog.log("extract FAILED \(url.lastPathComponent): \(error.localizedDescription)")
                 job.fail(error)
+                if let archiveError = error as? ArchiveError {
+                    switch archiveError {
+                    case .encrypted, .wrongPassword:
+                        needsPassword = true
+                        showingJob = false
+                        showingPasswordPrompt = true
+                    default:
+                        break
+                    }
+                }
             }
         }
     }
@@ -524,6 +652,10 @@ struct ArchiveDetailView: View {
                 }
             }.value
             doctorReport = report
+            if report.cancelled {
+                job.fail(ArchiveError.cancelled)
+                return
+            }
             job.finish(message: "Doctor done")
             showingJob = false
             showingDoctor = true
@@ -555,6 +687,46 @@ struct ArchiveDetailView: View {
                         control: control, progress: progress)
                 }.value
                 job.finish(message: "\(count) files recovered to \(destination.lastPathComponent)")
+            } catch {
+                job.fail(error)
+            }
+        }
+    }
+
+    private func runConvert(_ target: ConvertArchive.Target) {
+        let url = archive
+        let pass = password.isEmpty ? nil : password
+        job.start("Converting to \(target.rawValue)…")
+        showingJob = true
+        let control = job.control
+        Task {
+            do {
+                let output = try await Task.detached(priority: .userInitiated) {
+                    try ConvertArchive.convert(
+                        url, to: target, password: pass,
+                        into: AppDirs.extractRoot(toExtractedFolder: extractToFolder),
+                        control: control) { fraction, label in
+                        Task { @MainActor in job.update(fraction: fraction, label: label) }
+                    }
+                }.value
+                job.finish(message: "Converted to \(output.lastPathComponent) in Library")
+            } catch {
+                job.fail(error)
+            }
+        }
+    }
+
+    private func runChecksum() {
+        let url = archive
+        job.start("Hashing \(url.lastPathComponent)…")
+        showingJob = true
+        let control = job.control
+        Task {
+            do {
+                let result = try await Task.detached(priority: .userInitiated) {
+                    try Checksum.hashes(of: url, control: control)
+                }.value
+                job.finish(message: "SHA-256 \(result.sha256)")
             } catch {
                 job.fail(error)
             }

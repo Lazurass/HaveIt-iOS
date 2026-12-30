@@ -79,7 +79,7 @@ enum TarEngine {
     static func extract(_ archive: URL, selected: Set<String>?, into destination: URL,
                         control: ExtractControl,
                         progress: @escaping ArchiveEngine.Progress) throws -> Int {
-        let entries = try scan(archive).filter { selected == nil || selected!.contains($0.name) }
+        let entries = try scan(archive).filter { ArchiveEngine.isSelected($0.name, in: selected) }
         let total = max(1, ArchiveEngine.saturatingSum(entries.map { $0.size }))
         var done: Int64 = 0
         var count = 0
@@ -290,7 +290,7 @@ enum IsoEngine {
                         control: ExtractControl,
                         progress: @escaping ArchiveEngine.Progress) throws -> Int {
         let files = try collect(archive, control: control)
-            .filter { selected == nil || selected!.contains($0.path) }
+            .filter { ArchiveEngine.isSelected($0.path, in: selected) }
         let total = max(1, ArchiveEngine.saturatingSum(
             files.flatMap { $0.extents.map { $0.size } }))
         var copied: Int64 = 0

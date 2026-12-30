@@ -1,7 +1,7 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-// Pack It (feature 3): create ZIP/7z, 7z password, split into parts.
+// Pack It (feature 3): create ZIP/7Z/TAR.GZ, password, split into parts.
 
 struct PackView: View {
     @Environment(\.haveAccent) private var accent
@@ -15,6 +15,10 @@ struct PackView: View {
     @StateObject private var job = JobState()
     @State private var showingJob = false
     @State private var shareURLs: [URL] = []
+
+    private func isFolder(_ url: URL) -> Bool {
+        (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+    }
 
     private let splitOptions: [(String, Int)] = [
         ("No split", 0), ("10 MB parts", 10), ("50 MB parts", 50),
@@ -59,14 +63,31 @@ struct PackView: View {
 
                     if !picked.isEmpty {
                         VStack(spacing: 8) {
+                            HStack {
+                                Text("\(picked.count) picked")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button("Clear") { picked.removeAll() }
+                                    .font(.caption.weight(.semibold))
+                            }
                             ForEach(picked, id: \.path) { url in
                                 HStack {
-                                    Image(systemName: "doc.fill")
+                                    Image(systemName: isFolder(url)
+                                          ? "folder.fill" : "doc.fill")
                                         .foregroundStyle(.secondary)
                                     Text(url.lastPathComponent).lineLimit(1)
                                     Spacer()
-                                    Text(byteString(ArchiveEngine.fileSize(url)))
+                                    Text(isFolder(url) ? "Folder"
+                                         : byteString(ArchiveEngine.fileSize(url)))
                                         .font(.caption).foregroundStyle(.secondary)
+                                    Button {
+                                        picked.removeAll { $0.path == url.path }
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .accessibilityLabel("Remove \(url.lastPathComponent)")
                                 }
                                 .padding(12)
                                 .haveCard(cornerRadius: 14)
@@ -92,18 +113,18 @@ struct PackView: View {
                                 }
                             }
                             .pickerStyle(.segmented)
-                            .frame(width: 150)
+                            .frame(width: 190)
                         }
                         Divider()
                         HStack {
                             Text("Password").font(.subheadline.weight(.semibold))
                             Spacer()
-                            if format == .sevenZ {
+                            if format == .tarGzip {
+                                Text("TAR.GZ has no password")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            } else {
                                 SecureField("Optional", text: $password)
                                     .multilineTextAlignment(.trailing)
-                            } else {
-                                Text("7Z only in v0.2")
-                                    .font(.caption).foregroundStyle(.secondary)
                             }
                         }
                         Divider()
@@ -118,8 +139,13 @@ struct PackView: View {
                                 Text(splitOptions.first { $0.1 == splitMB }?.0 ?? "No split")
                             }
                         }
-                        if splitMB > 0, format == .zip {
-                            Text("ZIP split is byte-split (.001, .002…) — join parts with any splitter tool.")
+                        if format == .zip, !password.isEmpty {
+                            Text("ZIP password uses traditional ZipCrypto — weaker than 7Z AES. Use 7Z for real secrecy.")
+                                .font(.caption).foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        if splitMB > 0, format != .sevenZ {
+                            Text("Split is byte-split (.001, .002…) — join them back with Home → Join Parts.")
                                 .font(.caption).foregroundStyle(.secondary)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
@@ -172,8 +198,33 @@ struct PackView: View {
                       allowedContentTypes: [.item, .folder],
                       allowsMultipleSelection: true) { result in
             if case .success(let urls) = result {
-                // Copy into inbox so packing survives picker scope ending.
-                picked = urls.compactMap { url in
+                job.start("Importing picks…")
+                showingJob = true
+                Task {
+                    let imported = await Task.detached(priority: .userInitiated) {
+                        Self.importPicked(urls)
+                    }.value
+                    picked = imported
+                    if let first = imported.first, name == "Archive" {
+                        name = ArchiveEngine.baseName(of: first)
+                    }
+                    if imported.count < urls.count {
+                        job.finish(message: "\(imported.count) of \(urls.count) imported — some could not be copied")
+                    } else {
+                        job.finish(message: "\(imported.count) picked")
+                        showingJob = false
+                    }
+                }
+            }
+        }
+        .sheet(isPresented: $showingJob) {
+            ProgressSheet(job: job)
+        }
+    }
+
+    private static func importPicked(_ urls: [URL]) -> [URL] {
+        // Copy into inbox so packing survives picker scope ending.
+        var picked = urls.compactMap { url -> URL? in
                     let scoped = url.startAccessingSecurityScopedResource()
                     defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                     var isDir: ObjCBool = false
@@ -198,21 +249,14 @@ struct PackView: View {
                     try? FileManager.default.copyItem(at: url, to: dest)
                     return dest
                 }
-                if let first = picked.first, name == "Archive" {
-                    name = ArchiveEngine.baseName(of: first)
-                }
-            }
-        }
-        .sheet(isPresented: $showingJob) {
-            ProgressSheet(job: job)
-        }
+        return picked
     }
 
     private func runPack() {
         let files = picked
         let packName = name
         let packFormat = format
-        let pass = password.isEmpty ? nil : password
+        let pass = (password.isEmpty || format == .tarGzip) ? nil : password
         let split: Int64? = splitMB > 0 ? Int64(splitMB) * 1024 * 1024 : nil
         job.start("Packing…")
         showingJob = true

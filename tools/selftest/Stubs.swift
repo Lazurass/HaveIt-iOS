@@ -10,6 +10,11 @@ enum RarEngine {
         throw ArchiveError.unsupported("RAR not available in self-test")
     }
 
+    static func extractSingle(_ archive: URL, entry: ArchiveEntry,
+password: <redacted>
+        throw ArchiveError.unsupported("RAR not available in self-test")
+    }
+
     static func extract(_ archive: URL, selected: Set<String>?, into destination: URL,
                         password: String?, control: ExtractControl,
                         progress: @escaping ArchiveEngine.Progress) throws -> Int {
@@ -28,5 +33,31 @@ enum SevenZipEngine {
                         control: ExtractControl,
                         progress: @escaping ArchiveEngine.Progress) throws -> Int {
         throw ArchiveError.unsupported("7Z/XZ not available in self-test")
+    }
+}
+
+extension SevenZipEngine {
+    static func test(_ archive: URL, format: ArchiveFormat,
+password: <redacted>
+        throw ArchiveError.unsupported("7Z/XZ not available in self-test")
+    }
+
+    static func decompressXz(_ archive: URL, to target: URL) throws {
+        throw ArchiveError.unsupported("XZ not available in self-test")
+    }
+
+    static func pack7z(files: [(url: URL, archivePath: String)], to output: URL,
+password: <redacted>
+                       control: ExtractControl,
+                       progress: @escaping ArchiveEngine.Progress) throws -> [URL] {
+        throw ArchiveError.unsupported("7Z pack not available in self-test")
+    }
+}
+
+// Doctor references AppDirs (Models.swift, SwiftUI) only for a documents
+// path used in path-safety checks; stub it for the swiftc self-test.
+enum AppDirs {
+    static var documents: URL {
+        FileManager.default.temporaryDirectory
     }
 }

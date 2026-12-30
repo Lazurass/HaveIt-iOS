@@ -195,5 +195,153 @@ HaveLog.breadcrumb("selftest breadcrumb")
 Thread.sleep(forTimeInterval: 0.3)
 check("crash log written", HaveLog.readLog().contains("selftest breadcrumb"))
 
+
+// --- v0.3: Doctor never crashes, new formats, new tools ---
+func doctorNoCrash(_ name: String, _ file: String) {
+    let report = Doctor.diagnose(dir.appendingPathComponent(file),
+                                 password: nil, control: ExtractControl()) { _, _ in }
+    check("doctor survives \(name) (\(report.healthy ? "healthy" : "damaged"))",
+          !report.lines.isEmpty)
+}
+doctorNoCrash("truncated zip", "truncated.zip")
+doctorNoCrash("bogus zip", "bogus.zip")
+doctorNoCrash("evil zip64", "evil64.zip")
+doctorNoCrash("duplicate names", "duplicates.zip")
+doctorNoCrash("random bytes", "random.bin")
+doctorNoCrash("empty file", "empty.bin")
+doctorNoCrash("damaged zip", "damaged.zip")
+doctorNoCrash("truncated bz2", "truncated.bz2")
+doctorNoCrash("valid tar.gz", "test.tar.gz")
+doctorNoCrash("valid tar.bz2", "test.tar.bz2")
+doctorNoCrash("deb", "pkg.deb")
+do {
+    let report = Doctor.diagnose(dir.appendingPathComponent("plain.zip"),
+                                 password: nil, control: ExtractControl()) { _, _ in }
+    check("doctor healthy zip", report.healthy)
+} 
+
+do {
+    let dest = work.appendingPathComponent("bz2-out")
+    let count = try ArchiveEngine.extract(
+        dir.appendingPathComponent("single.bz2"), selected: nil, into: dest,
+password: <redacted>
+    let files = try FileManager.default.contentsOfDirectory(atPath: dest.path)
+    let content = files.first.map { read(dest.appendingPathComponent($0)) } ?? ""
+    check("bz2 extract", count == 1 && content.hasPrefix("bzip2 hello haveit"))
+} catch { check("bz2 (\(error))", false) }
+
+do {
+    let dest = work.appendingPathComponent("tarbz2-out")
+    _ = try ArchiveEngine.extract(
+        dir.appendingPathComponent("test.tar.bz2"), selected: nil, into: dest,
+password: <redacted>
+    check("tar.bz2 content", read(dest.appendingPathComponent("b.txt"))
+        .hasPrefix("tar bz2 hello"))
+} catch { check("tar.bz2 (\(error))", false) }
+
+do {
+    let listed = try ArchiveEngine.list(dir.appendingPathComponent("lib.a"),
+                                        password: nil)
+    check("ar list", listed.entries.count == 2)
+    let dest = work.appendingPathComponent("ar-out")
+    _ = try ArchiveEngine.extract(dir.appendingPathComponent("lib.a"),
+                                  selected: nil, into: dest, password: nil,
+                                  control: ExtractControl()) { _, _ in }
+    check("ar content", read(dest.appendingPathComponent("one.txt")) == "ar one\n")
+} catch { check("ar (\(error))", false) }
+
+do {
+    let dest = work.appendingPathComponent("deb-out")
+    _ = try ArchiveEngine.extract(dir.appendingPathComponent("pkg.deb"),
+                                  selected: nil, into: dest, password: nil,
+                                  control: ExtractControl()) { _, _ in }
+    check("deb content", read(dest.appendingPathComponent("usr/share/doc/hello.txt"))
+        .hasPrefix("deb hello"))
+    let dest2 = work.appendingPathComponent("deb-bz2-out")
+    _ = try ArchiveEngine.extract(dir.appendingPathComponent("pkg-bz2.deb"),
+                                  selected: nil, into: dest2, password: nil,
+                                  control: ExtractControl()) { _, _ in }
+    check("deb bz2 payload", read(dest2.appendingPathComponent("opt/app.txt"))
+        .hasPrefix("deb bz2 hello"))
+} catch { check("deb (\(error))", false) }
+
+do {
+    let dest = work.appendingPathComponent("aes-out")
+    _ = try ZipEngine.extract(dir.appendingPathComponent("aes.zip"),
+                              selected: nil, into: dest, password: "hunter2",
+                              control: ExtractControl()) { _, _ in }
+    check("aes-zip content", read(dest.appendingPathComponent("aes.txt"))
+        .hasPrefix("aes secret haveit"))
+    do {
+        _ = try ZipEngine.extract(dir.appendingPathComponent("aes.zip"),
+                                  selected: nil,
+                                  into: work.appendingPathComponent("aes-bad"),
+password: <redacted>
+        check("aes-zip wrong password rejected", false)
+    } catch ArchiveError.wrongPassword {
+        check("aes-zip wrong password rejected", true)
+    }
+} catch { check("aes-zip (\(error))", false) }
+
+// Pack ZIP with ZipCrypto password round-trip
+do {
+    let src = work.appendingPathComponent("pack-pw.txt")
+    try Data(String(repeating: "locked pack\n", count: 200).utf8).write(to: src)
+    let outputs = try PackEngine.pack(
+        picked: [src], name: "locked", format: .zip, password: "hunter2",
+        splitSize: nil, into: work, control: ExtractControl()) { _, _ in }
+    let dest = work.appendingPathComponent("pack-pw-out")
+    _ = try ZipEngine.extract(outputs[0], selected: nil, into: dest,
+password: <redacted>
+    check("pack zip password round-trip",
+          read(dest.appendingPathComponent("pack-pw.txt")).hasPrefix("locked pack"))
+} catch { check("pack zip password (\(error))", false) }
+
+// Join split parts
+do {
+    let original = Data((0..<5000).map { UInt8($0 % 251) })
+    let part1 = work.appendingPathComponent("joined.bin.001")
+    let part2 = work.appendingPathComponent("joined.bin.002")
+    try original.prefix(3000).write(to: part1)
+    try original.suffix(2000).write(to: part2)
+    let joined = try JoinParts.join(parts: [part2, part1], into: work,
+                                    control: ExtractControl()) { _, _ in }
+    check("join parts", (try? Data(contentsOf: joined)) == original)
+} catch { check("join (\(error))", false) }
+
+// Checksum known vector: sha256("abc")
+do {
+    let file = work.appendingPathComponent("abc.txt")
+    try Data("abc".utf8).write(to: file)
+    let result = try Checksum.hashes(of: file, control: ExtractControl())
+    check("checksum sha256", result.sha256
+        == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    check("checksum md5", result.md5 == "900150983cd24fb0d6963f7d28e17f72")
+} catch { check("checksum (\(error))", false) }
+
+// Convert ZIP -> TAR.GZ -> extract
+do {
+    let converted = try ConvertArchive.convert(
+        dir.appendingPathComponent("plain.zip"), to: .tarGzip, password: nil,
+        into: work, control: ExtractControl()) { _, _ in }
+    let dest = work.appendingPathComponent("convert-out")
+    _ = try ArchiveEngine.extract(converted, selected: nil, into: dest,
+password: <redacted>
+    check("convert zip->tar.gz", read(dest.appendingPathComponent("hello.txt"))
+        .hasPrefix("hello haveit"))
+} catch { check("convert (\(error))", false) }
+
+// Batch extract two archives
+do {
+    let parent = work.appendingPathComponent("batch-out")
+    try FileManager.default.createDirectory(at: parent,
+                                            withIntermediateDirectories: true)
+    let result = BatchExtract.run(
+        archives: [dir.appendingPathComponent("plain.zip"),
+                   dir.appendingPathComponent("test.tar.gz")],
+        into: parent, control: ExtractControl()) { _, _ in }
+    check("batch extract", result.extracted == 2 && result.failed == 0)
+} catch { check("batch (\(error))", false) }
+
 print(failures == 0 ? "ALL SELF-TESTS PASSED" : "\(failures) SELF-TEST(S) FAILED")
 exit(failures == 0 ? 0 : 1)

@@ -19,6 +19,10 @@ enum ArchiveFormat: String {
     case xz = "XZ"
     case tarXz = "TAR.XZ"
     case iso = "ISO"
+    case bzip2 = "BZ2"
+    case tarBzip2 = "TAR.BZ2"
+    case ar = "AR"
+    case deb = "DEB"
 }
 
 enum ArchiveError: LocalizedError {
@@ -99,6 +103,16 @@ struct ZipCrypto {
         key1 = key1 &* 134775813 &+ 1
         key2 = CRC32.updateRaw(key2, byte: UInt8((key1 >> 24) & 0xFF))
     }
+    mutating func encrypt(_ data: Data) -> Data {
+        var out = Data()
+        out.reserveCapacity(data.count)
+        for byte in data {
+            let temp = key2 | 2
+            out.append(byte ^ UInt8(((temp &* (temp ^ 1)) >> 8) & 0xFF))
+            updateKeys(byte)
+        }
+        return out
+    }
     mutating func decrypt(_ data: Data) -> Data {
         // Iterate bytes, never subscript: Data slices have non-zero
         // startIndex and data[i] traps on them.
@@ -142,6 +156,13 @@ enum ArchiveEngine {
         if head.starts(with: [0x1F, 0x8B]) {
             return (name.hasSuffix(".tar.gz") || ext == "tgz") ? .tarGzip : .gzip
         }
+        if head.starts(with: [0x42, 0x5A, 0x68]) {
+            return (name.hasSuffix(".tar.bz2") || ext == "tbz2" || ext == "tbz")
+                ? .tarBzip2 : .bzip2
+        }
+        if head.starts(with: Array("!<arch>\n".utf8)) {
+            return ext == "deb" ? .deb : .ar
+        }
         if let cd = try? readBytes(archive, offset: 32769, count: 5),
            cd == Data("CD001".utf8) { return .iso }
         if let magic = try? readBytes(archive, offset: 257, count: 5),
@@ -157,14 +178,20 @@ enum ArchiveEngine {
         case "xz": return name.hasSuffix(".tar.xz") ? .tarXz : .xz
         case "txz": return .tarXz
         case "iso": return .iso
-        case "bz2", "tbz2":
-            throw ArchiveError.unsupported("BZIP2 isn't supported in v0.2 yet. Supported: ZIP, 7Z, RAR, TAR, GZ, TAR.GZ, XZ, TAR.XZ, ISO + zip-family (IPA/APK/EPUB/DOCX).")
+        case "bz2": return name.hasSuffix(".tar.bz2") ? .tarBzip2 : .bzip2
+        case "tbz2", "tbz": return .tarBzip2
+        case "deb": return .deb
+        case "ar", "a": return .ar
         case "zst", "tzst":
-            throw ArchiveError.unsupported("Zstandard isn't supported in v0.2 yet. Supported: ZIP, 7Z, RAR, TAR, GZ, TAR.GZ, XZ, TAR.XZ, ISO + zip-family (IPA/APK/EPUB/DOCX).")
+            throw ArchiveError.unsupported("Zstandard (ZST) isn't supported yet — no verified iOS decoder is bundled. Supported: ZIP (incl. AES + ZipCrypto passwords), 7Z, RAR, TAR, GZ, BZ2, XZ, TAR.GZ, TAR.BZ2, TAR.XZ, ISO, DEB, AR + zip-family (IPA/APK/EPUB/DOCX).")
         case "cab":
-            throw ArchiveError.unsupported("CAB isn't supported in v0.2 yet. Supported: ZIP, 7Z, RAR, TAR, GZ, TAR.GZ, XZ, TAR.XZ, ISO + zip-family (IPA/APK/EPUB/DOCX).")
+            throw ArchiveError.unsupported("CAB isn't supported yet (MSZIP/LZX cabinets need a decoder HaveIt doesn't bundle). Supported: ZIP, 7Z, RAR, TAR, GZ, BZ2, XZ, ISO, DEB, AR + zip-family.")
+        case "dmg":
+            throw ArchiveError.unsupported("DMG disk images aren't supported (Apple UDIF format). Supported: ZIP, 7Z, RAR, TAR, GZ, BZ2, XZ, ISO, DEB, AR + zip-family.")
+        case "msi":
+            throw ArchiveError.unsupported("MSI installers aren't supported (Windows OLE/CAB container). Supported: ZIP, 7Z, RAR, TAR, GZ, BZ2, XZ, ISO, DEB, AR + zip-family.")
         default:
-            throw ArchiveError.unsupported("That file type can't be extracted in v0.2. Supported: ZIP, 7Z, RAR, TAR, GZ, TAR.GZ, XZ, TAR.XZ, ISO + zip-family (IPA/APK/EPUB/DOCX).")
+            throw ArchiveError.unsupported("That file type can't be extracted yet. Supported: ZIP (incl. AES + ZipCrypto passwords), 7Z, RAR, TAR, GZ, BZ2, XZ, TAR.GZ, TAR.BZ2, TAR.XZ, ISO, DEB, AR + zip-family (IPA/APK/EPUB/DOCX).")
         }
     }
 
@@ -185,6 +212,18 @@ enum ArchiveEngine {
             defer { try? FileManager.default.removeItem(at: temp) }
             return (format, try TarEngine.list(temp))
         case .iso: return (format, try IsoEngine.list(archive))
+        case .bzip2:
+            var name = archive.lastPathComponent
+            if name.lowercased().hasSuffix(".bz2") { name = String(name.dropLast(4)) }
+            return (format, [ArchiveEntry(path: name.isEmpty ? "extracted" : name,
+                                           size: 0, compressedSize: fileSize(archive),
+                                           isDirectory: false, encrypted: false, crc32: 0)])
+        case .tarBzip2:
+            let temp = try Bzip2Engine.decompressToTemp(archive, control: ExtractControl())
+            defer { try? FileManager.default.removeItem(at: temp) }
+            return (format, try TarEngine.list(temp))
+        case .ar: return (format, try ArEngine.list(archive))
+        case .deb: return (format, try DebEngine.list(archive))
         case .rar: return (format, try RarEngine.list(archive, password: password))
         case .sevenZ, .xz, .tarXz:
             return (format, try SevenZipEngine.list(archive, format: format, password: password))
@@ -218,6 +257,21 @@ enum ArchiveEngine {
         case .iso:
             return try IsoEngine.extract(archive, selected: selected, into: destination,
                                          control: control, progress: progress)
+        case .bzip2:
+            return try Bzip2Engine.extractSingle(archive, into: destination,
+                                                 control: control, progress: progress)
+        case .tarBzip2:
+            progress(nil, "TAR.BZ2 · decompressing")
+            let temp = try Bzip2Engine.decompressToTemp(archive, control: control)
+            defer { try? FileManager.default.removeItem(at: temp) }
+            return try TarEngine.extract(temp, selected: selected, into: destination,
+                                         control: control, progress: progress)
+        case .ar:
+            return try ArEngine.extract(archive, selected: selected, into: destination,
+                                        control: control, progress: progress)
+        case .deb:
+            return try DebEngine.extract(archive, selected: selected, into: destination,
+                                         control: control, progress: progress)
         case .rar:
             return try RarEngine.extract(archive, selected: selected, into: destination,
                                          password: password, control: control, progress: progress)
@@ -230,12 +284,15 @@ enum ArchiveEngine {
 
     /// Peek: extract one entry to a temp file for QuickLook/share.
     static func extractSingle(_ archive: URL, entry: ArchiveEntry,
-                              password: String?) throws -> URL {
+                              password: String?,
+                              control: ExtractControl = ExtractControl(),
+                              progress: @escaping Progress = { _, _ in }) throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("haveit-peek-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let count = try extract(archive, selected: [entry.path], into: dir,
-                                password: password, control: ExtractControl()) { _, _ in }
+                                password: password, control: control,
+                                progress: progress)
         guard count > 0, let target = safeDestination(entryPath: entry.path, in: dir),
               FileManager.default.fileExists(atPath: target.path) else {
             throw ArchiveError.corrupt("could not read \(entry.name) from the archive")
@@ -248,7 +305,7 @@ enum ArchiveEngine {
     static func baseName(of archive: URL) -> String {
         var name = archive.lastPathComponent
         let lower = name.lowercased()
-        for suffix in [".tar.gz", ".tar.xz"] where lower.hasSuffix(suffix) {
+        for suffix in [".tar.gz", ".tar.xz", ".tar.bz2"] where lower.hasSuffix(suffix) {
             name = String(name.dropLast(suffix.count))
             return sanitize(name)
         }
@@ -316,16 +373,27 @@ enum ArchiveEngine {
         return values?.volumeAvailableCapacityForImportantUsage ?? Int64.max
     }
 
+    /// Selected-set match incl. folder selection (path under a selected folder).
+    static func isSelected(_ path: String, in selected: Set<String>?) -> Bool {
+        guard let selected else { return true }
+        if selected.contains(path) { return true }
+        return selected.contains { path.hasPrefix($0.hasSuffix("/") ? $0 : $0 + "/") }
+    }
+
     static func copyStream(from handle: FileHandle, length: Int64, to destination: URL,
                            control: ExtractControl,
                            transform: ((Data) -> Data)? = nil,
+                           discard: Bool = false,
                            onChunk: (Int64) -> Void = { _ in }) throws -> UInt32 {
         guard length >= 0 else { throw ArchiveError.corrupt("negative entry size") }
-        try FileManager.default.createDirectory(
-            at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-        FileManager.default.createFile(atPath: destination.path, contents: Data())
-        let out = try FileHandle(forWritingTo: destination)
-        defer { try? out.close() }
+        var out: FileHandle?
+        if !discard {
+            try FileManager.default.createDirectory(
+                at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+            FileManager.default.createFile(atPath: destination.path, contents: Data())
+            out = try FileHandle(forWritingTo: destination)
+        }
+        defer { try? out?.close() }
         var crc: UInt32 = 0xFFFF_FFFF
         var remaining = length
         while remaining > 0 {
@@ -335,7 +403,7 @@ enum ArchiveEngine {
             if chunk.isEmpty { throw ArchiveError.corrupt("unexpected end of file") }
             if let transform { chunk = transform(chunk) }
             crc = CRC32.update(crc, data: chunk)
-            try out.write(contentsOf: chunk)
+            try out?.write(contentsOf: chunk)
             remaining -= Int64(chunk.count)
             onChunk(Int64(chunk.count))
         }
@@ -347,15 +415,20 @@ enum ArchiveEngine {
     static func inflateStream(from handle: FileHandle, compressedLength: Int64,
                               expectedSize: Int64, to target: URL,
                               control: ExtractControl,
-                              transform: ((Data) -> Data)? = nil) throws -> UInt32 {
+                              transform: ((Data) -> Data)? = nil,
+                              discard: Bool = false) throws -> UInt32 {
         guard compressedLength >= 0 else {
             throw ArchiveError.corrupt("negative compressed size")
         }
-        try FileManager.default.createDirectory(
-            at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-        FileManager.default.createFile(atPath: target.path, contents: Data())
-        let out = try FileHandle(forWritingTo: target)
-        defer { try? out.close() }
+        var out: FileHandle?
+        if !discard {
+            try FileManager.default.createDirectory(
+                at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            FileManager.default.createFile(atPath: target.path, contents: Data())
+            out = try FileHandle(forWritingTo: target)
+        }
+        defer { try? out?.close() }
+        let spaceCap = freeSpace()
         var written: Int64 = 0
         var crc: UInt32 = 0xFFFF_FFFF
         var writeError: Error?
@@ -367,8 +440,11 @@ enum ArchiveEngine {
                 if expectedSize > 0, written + Int64(data.count) > expectedSize {
                     throw ArchiveError.corrupt("entry expands past declared size")
                 }
+                if expectedSize == 0, written + Int64(data.count) > spaceCap {
+                    throw ArchiveError.corrupt("entry expands past free space (archive bomb?)")
+                }
                 crc = CRC32.update(crc, data: data)
-                try out.write(contentsOf: data)
+                try out?.write(contentsOf: data)
                 written += Int64(data.count)
             } catch { writeError = error }
         }

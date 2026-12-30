@@ -43,3 +43,18 @@ Formats in v0.1: ZIP (+ZipCrypto password), 7Z (+password), RAR/RAR5
 (IPA/APK/JAR/EPUB/DOCX/XLSX/PPTX/ODT/CBZ).
 Not in v0.1 (Settings shows them greyed "not in v0.1"): CAB, ZST, BZ2,
 DMG, MSI, DEB, AES-encrypted ZIP.
+
+
+## v0.3 status (2026-12-30)
+
+- Doctor rewritten defensive: streaming verify, no whole-archive temp
+  extraction, cancel/progress, malformed input = report, never a crash.
+  Self-tests cover truncated/bogus/evil-ZIP64/duplicate/random/empty.
+- New formats: BZ2 + TAR.BZ2 (pure-Swift decoder), DEB + AR,
+  WinZip AES-ZIP decrypt. CAB/ZST/DMG/MSI honestly unsupported.
+- Pack It: ZIP ZipCrypto password, TAR.GZ output, split parts joinable
+  in-app. Storage Saver label clarifies ZIP clean-behind vs other
+  formats extract-then-delete.
+- New tools: Batch Extract, Join Split Parts, Convert archive,
+  Checksum (SHA-256/MD5), saved passwords (Keychain auto-try).
+- About shows Lazura's GitHub profile picture; version reads the bundle.

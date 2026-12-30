@@ -14,6 +14,8 @@ struct ZipEntry {
     var uncompressedSize: Int64
     var localHeaderOffset: Int64
     var externalAttributes: UInt32
+    var aesStrength: Int = 0
+    var aesActualMethod: UInt16 = 0
     var isDirectory: Bool { name.hasSuffix("/") }
     var encrypted: Bool { flags & 0x0001 != 0 }
     var isSymlink: Bool { (externalAttributes >> 16) & 0o170000 == 0o120000 }
@@ -116,6 +118,8 @@ enum ZipEngine {
             let nameData = directory.subdata(in: nameStart..<(nameStart + nameLength))
             let name = String(data: nameData, encoding: .utf8)
                 ?? String(data: nameData, encoding: .isoLatin1) ?? ""
+            var aesStrength = 0
+            var aesActualMethod: UInt16 = 0
             var extraPos = nameStart + nameLength
             let extraEnd = extraPos + extraLength
             while extraPos + 4 <= extraEnd {
@@ -123,6 +127,11 @@ enum ZipEngine {
                 let fieldSize = Int(directory.u16le(extraPos + 2))
                 let fieldStart = extraPos + 4
                 guard fieldStart + fieldSize <= extraEnd else { break }
+                if fieldID == 0x9901, fieldSize >= 7 {
+                    // WinZip AES: version(2) "AE"(2) strength(1) method(2)
+                    aesStrength = Int(directory[directory.startIndex + fieldStart + 4])
+                    aesActualMethod = directory.u16le(fieldStart + 5)
+                }
                 if fieldID == 0x0001 {
                     var cursor = fieldStart
                     let fieldEnd = fieldStart + fieldSize
@@ -166,7 +175,9 @@ enum ZipEngine {
                                     uncompressedSize: uncompressed,
                                     localHeaderOffset: ArchiveEngine.saturatingAdd(
                                         localOffset, prefixShift),
-                                    externalAttributes: externalAttributes))
+                                    externalAttributes: externalAttributes,
+                                    aesStrength: aesStrength,
+                                    aesActualMethod: aesActualMethod))
             pos = nameStart + nameLength + extraLength + commentLength
         }
         return entries
@@ -176,7 +187,7 @@ enum ZipEngine {
                         password: String?, control: ExtractControl,
                         progress: @escaping ArchiveEngine.Progress) throws -> Int {
         let all = try entries(archive)
-        let wanted = all.filter { selected == nil || selected!.contains($0.name) }
+        let wanted = all.filter { ArchiveEngine.isSelected($0.name, in: selected) }
         return try extractEntries(wanted, from: archive, into: destination,
                                   password: password, control: control, progress: progress)
     }
@@ -226,7 +237,8 @@ enum ZipEngine {
 
     private static func extractEntryInner(_ entry: ZipEntry, handle: FileHandle,
                                           to target: URL, password: String?,
-                                          control: ExtractControl) throws {
+                                          control: ExtractControl,
+                                          discard: Bool) throws {
         let archiveSize = (try? handle.seekToEnd()) ?? 0
         guard entry.localHeaderOffset >= 0,
               UInt64(entry.localHeaderOffset) < archiveSize,
@@ -248,11 +260,62 @@ enum ZipEngine {
             throw ArchiveError.corrupt("entry \(entry.name) data runs past end of archive")
         }
 
-        var crypto: ZipCrypto?
-        if entry.encrypted {
-            guard entry.method != 99 else {
-                throw ArchiveError.unsupported("AES-encrypted ZIP isn't supported in v0.2 (traditional ZipCrypto is).")
+        // AES entries from a local-header scan may lack central extra data:
+        // parse the local extra field for 0x9901 too.
+        var aesStrength = entry.aesStrength
+        var aesActualMethod = entry.aesActualMethod
+        if entry.method == 99, aesStrength == 0, extraLength >= 4 {
+            try handle.seek(toOffset: UInt64(entry.localHeaderOffset + 30
+                                             + Int64(nameLength)))
+            let extra = handle.readData(ofLength: extraLength)
+            var pos = 0
+            while pos + 4 <= extra.count {
+                let fieldID = extra.u16le(pos)
+                let fieldSize = Int(extra.u16le(pos + 2))
+                guard pos + 4 + fieldSize <= extra.count else { break }
+                if fieldID == 0x9901, fieldSize >= 7 {
+                    aesStrength = Int(extra[extra.startIndex + pos + 4 + 4])
+                    aesActualMethod = extra.u16le(pos + 4 + 5)
+                }
+                pos += 4 + fieldSize
             }
+        }
+
+        var transform: ((Data) -> Data)?
+        var aesDecryptor: AesZip.Decryptor?
+        var aesAuthOffset: Int64 = -1
+        let effectiveMethod = entry.method == 99 ? aesActualMethod : entry.method
+        if entry.method == 99 {
+            guard let saltLength = AesZip.saltLength(strength: aesStrength) else {
+                throw ArchiveError.unsupported(
+                    "AES-encrypted ZIP with unknown strength \(aesStrength).")
+            }
+            guard let password, !password.isEmpty else {
+                throw ArchiveError.encrypted
+            }
+            let overhead = Int64(saltLength + 2 + 10)
+            guard dataLength > overhead else {
+                throw ArchiveError.corrupt("truncated AES entry \(entry.name)")
+            }
+            try handle.seek(toOffset: UInt64(dataOffset))
+            let saltData = handle.readData(ofLength: saltLength + 2)
+            guard saltData.count == saltLength + 2 else {
+                throw ArchiveError.corrupt("truncated AES salt")
+            }
+            let salt = [UInt8](saltData.prefix(saltLength))
+            let verifier = [UInt8](saltData.suffix(2))
+            let keys = try AesZip.deriveKeys(password: password, salt: salt,
+                                             strength: aesStrength)
+            guard keys.verifier == verifier else {
+                throw ArchiveError.wrongPassword
+            }
+            let decryptor = AesZip.Decryptor(keys: keys)
+            aesDecryptor = decryptor
+            transform = { (try? decryptor.decrypt($0)) ?? Data() }
+            dataOffset += Int64(saltLength + 2)
+            dataLength -= overhead
+            aesAuthOffset = dataOffset + dataLength
+        } else if entry.encrypted {
             guard let password, !password.isEmpty else { throw ArchiveError.encrypted }
             var cipher = ZipCrypto(password: password)
             try handle.seek(toOffset: UInt64(dataOffset))
@@ -262,37 +325,48 @@ enum ZipEngine {
             // Check byte: high byte of CRC, or of DOS time when bit 3 is set.
             let checkByte = UInt8((entry.crc32 >> 24) & 0xFF)
             let timeByte = UInt8((local.u16le(12) >> 8) & 0xFF)
-            guard plain[11] == checkByte || plain[11] == timeByte else {
+            guard plain[plain.startIndex + 11] == checkByte
+                    || plain[plain.startIndex + 11] == timeByte else {
                 throw ArchiveError.wrongPassword
             }
-            crypto = cipher
+            var mutableCipher = cipher
+            transform = { mutableCipher.decrypt($0) }
             dataOffset += 12
             dataLength -= 12
             guard dataLength >= 0 else { throw ArchiveError.corrupt("bad encrypted entry size") }
         }
         try handle.seek(toOffset: UInt64(dataOffset))
-        let transform: ((Data) -> Data)?
-        if var cipher = crypto {
-            transform = { cipher.decrypt($0) }
-        } else {
-            transform = nil
-        }
         let crc: UInt32
-        switch entry.method {
+        switch effectiveMethod {
         case 0:
             crc = try ArchiveEngine.copyStream(from: handle, length: dataLength,
                                                to: target, control: control,
-                                               transform: transform)
+                                               transform: transform,
+                                               discard: discard)
         case 8:
             crc = try ArchiveEngine.inflateStream(from: handle, compressedLength: dataLength,
                                                   expectedSize: entry.uncompressedSize,
                                                   to: target, control: control,
-                                                  transform: transform)
-        case 99:
-            throw ArchiveError.unsupported("AES-encrypted ZIP isn't supported in v0.2.")
+                                                  transform: transform,
+                                                  discard: discard)
+        case 12:
+            throw ArchiveError.unsupported(
+                "ZIP bzip2 compression method isn't supported yet — re-pack as 7Z/ZIP-deflate.")
+        case 14:
+            throw ArchiveError.unsupported(
+                "ZIP LZMA compression method isn't supported yet — re-pack as 7Z/ZIP-deflate.")
         default:
             throw ArchiveError.unsupported(
-                "ZIP compression method \(entry.method) isn't supported (stored/deflate only).")
+                "ZIP compression method \(effectiveMethod) isn't supported (stored/deflate, ZipCrypto + AES passwords).")
+        }
+        if let aesDecryptor, aesAuthOffset >= 0 {
+            try handle.seek(toOffset: UInt64(aesAuthOffset))
+            let storedAuth = handle.readData(ofLength: 10)
+            guard storedAuth.count == 10,
+                  [UInt8](storedAuth) == aesDecryptor.authenticationCode() else {
+                throw ArchiveError.corrupt(
+                    "AES authentication failed for \(entry.name) — wrong password or damaged file")
+            }
         }
         if entry.crc32 != 0, crc != entry.crc32 {
             throw ArchiveError.corrupt("CRC mismatch for \(entry.name) — file is damaged")
@@ -308,7 +382,10 @@ enum ZipEngine {
     /// extraction of those uses the next header as the data boundary only
     /// when the method is stored — deflate streams self-terminate, so we
     /// bound them by the next signature and let inflate verify.
-    static func scanLocalHeaders(_ archive: URL) throws -> [ZipEntry] {
+    static func scanLocalHeaders(_ archive: URL,
+                                 control: ExtractControl = ExtractControl(),
+                                 progress: @escaping ArchiveEngine.Progress = { _, _ in })
+        throws -> [ZipEntry] {
         let size = ArchiveEngine.fileSize(archive)
         let handle = try FileHandle(forReadingFrom: archive)
         defer { try? handle.close() }
@@ -318,6 +395,12 @@ enum ZipEngine {
         var carry = Data()
         var carryBase: Int64 = 0
         while offset < size {
+            try control.check()
+            if size > 0 {
+                progress(Double(offset) / Double(size), "Doctor · scanning local headers")
+            }
+            // Cap: a file full of fake PK signatures must not OOM the scan.
+            if found.count >= 100_000 { break }
             try handle.seek(toOffset: UInt64(offset))
             let chunk = handle.readData(ofLength: chunkSize)
             if chunk.isEmpty { break }
@@ -362,7 +445,7 @@ enum ZipEngine {
             carryBase = offset + Int64(chunk.count) - Int64(keep)
             offset += Int64(chunk.count)
         }
-        if found.count > 2_000_000 { found = Array(found.prefix(2_000_000)) }
+        if found.count > 100_000 { found = Array(found.prefix(100_000)) }
         // De-duplicate by offset, keep order.
         var seen = Set<Int64>()
         return found.filter { seen.insert($0.localHeaderOffset).inserted }
@@ -371,6 +454,7 @@ enum ZipEngine {
     // MARK: Pack It — write a ZIP (stored/deflate, no password)
 
     static func writeZip(files: [(url: URL, archivePath: String)], to output: URL,
+                         password: String? = nil,
                          control: ExtractControl,
                          progress: @escaping ArchiveEngine.Progress) throws {
         FileManager.default.createFile(atPath: output.path, contents: Data())
@@ -411,29 +495,46 @@ enum ZipEngine {
                 file.url, to: temp, control: control)
             let nameData = Data(file.archivePath.utf8)
             let localOffset = offset
+            let encrypted = password != nil && !(password?.isEmpty ?? true)
+            let storedCompressed = compressedSize + (encrypted ? 12 : 0)
+            let flags: UInt16 = encrypted ? 0x0801 : 0x0800
             var local = Data()
-            local += u32(0x04034B50); local += u16(20); local += u16(0x0800) // UTF-8
+            local += u32(0x04034B50); local += u16(20); local += u16(flags)
             local += u16(method); local += u16(0); local += u16(0x21) // time/date
-            guard compressedSize >= 0, compressedSize <= Int64(UInt32.max),
+            guard storedCompressed >= 0, storedCompressed <= Int64(UInt32.max),
                   localOffset <= Int64(UInt32.max) else {
                 throw ArchiveError.unsupported("Archive too large for ZIP Pack It (4 GB max).")
             }
-            local += u32(crc); local += u32(UInt32(compressedSize))
+            local += u32(crc); local += u32(UInt32(storedCompressed))
             local += u32(UInt32(size)); local += u16(UInt16(nameData.count)); local += u16(0)
             local += nameData
             try append(local)
             let tempHandle = try FileHandle(forReadingFrom: temp)
-            while true {
-                let chunk = tempHandle.readData(ofLength: 256 * 1024)
-                if chunk.isEmpty { break }
-                try append(chunk)
+            if encrypted, let password {
+                // Traditional ZipCrypto: 12-byte header (11 random + CRC
+                // check byte) then encrypted compressed data.
+                var cipher = ZipCrypto(password: password)
+                var header = (0..<11).map { _ in UInt8.random(in: 0...255) }
+                header.append(UInt8((crc >> 24) & 0xFF))
+                try append(cipher.encrypt(Data(header)))
+                while true {
+                    let chunk = tempHandle.readData(ofLength: 256 * 1024)
+                    if chunk.isEmpty { break }
+                    try append(cipher.encrypt(chunk))
+                }
+            } else {
+                while true {
+                    let chunk = tempHandle.readData(ofLength: 256 * 1024)
+                    if chunk.isEmpty { break }
+                    try append(chunk)
+                }
             }
             try? tempHandle.close()
 
             var record = Data()
             record += u32(0x02014B50); record += u16(20); record += u16(20)
-            record += u16(0x0800); record += u16(method); record += u16(0); record += u16(0x21)
-            record += u32(crc); record += u32(UInt32(compressedSize)); record += u32(UInt32(size))
+            record += u16(flags); record += u16(method); record += u16(0); record += u16(0x21)
+            record += u32(crc); record += u32(UInt32(storedCompressed)); record += u32(UInt32(size))
             record += u16(UInt16(nameData.count)); record += u16(0); record += u16(0)
             record += u16(0); record += u16(0); record += u32(0); record += u32(UInt32(localOffset))
             record += nameData

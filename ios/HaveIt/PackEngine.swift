@@ -1,7 +1,7 @@
 import Foundation
 
 // Feature 3 — Pack It: create ZIP or 7z from picked files/folders.
-// ZIP: own writer, no password (honest — password is 7z-only in v0.1),
+// ZIP: own writer, optional traditional ZipCrypto password (7z AES is stronger),
 // optional byte-split into .001/.002 parts (join with any splitter tool
 // or `cat`). 7z: PLzmaSDK, optional password (content+header encrypted),
 // optional native multivolume split (.7z.001...).
@@ -9,8 +9,15 @@ import Foundation
 enum PackFormat: String, CaseIterable, Identifiable {
     case zip = "ZIP"
     case sevenZ = "7Z"
+    case tarGzip = "TAR.GZ"
     var id: String { rawValue }
-    var fileExtension: String { self == .zip ? "zip" : "7z" }
+    var fileExtension: String {
+        switch self {
+        case .zip: return "zip"
+        case .sevenZ: return "7z"
+        case .tarGzip: return "tar.gz"
+        }
+    }
 }
 
 enum PackEngine {
@@ -52,14 +59,17 @@ enum PackEngine {
         try FileManager.default.createDirectory(at: directory,
                                                 withIntermediateDirectories: true)
         let cleanName = ArchiveEngine.sanitize(name)
-        let output = directory.appendingPathComponent(
+        var output = directory.appendingPathComponent(
             "\(cleanName).\(format.fileExtension)")
-        if FileManager.default.fileExists(atPath: output.path) {
-            try? FileManager.default.removeItem(at: output)
+        var counter = 1
+        while FileManager.default.fileExists(atPath: output.path) {
+            output = directory.appendingPathComponent(
+                "\(cleanName)-\(counter).\(format.fileExtension)")
+            counter += 1
         }
         switch format {
         case .zip:
-            try ZipEngine.writeZip(files: files, to: output,
+            try ZipEngine.writeZip(files: files, to: output, password: password,
                                    control: control, progress: progress)
             if let splitSize, splitSize > 0,
                ArchiveEngine.fileSize(output) > splitSize {
