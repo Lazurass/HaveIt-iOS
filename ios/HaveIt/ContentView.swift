@@ -847,7 +847,6 @@ struct LogsView: View {
             Text("Deletes HaveIt-log.txt and the crash marker.")
         }
         .onAppear(perform: reload)
-        .quickLookPreview($previewURL)
     }
 
     private func reload() {
