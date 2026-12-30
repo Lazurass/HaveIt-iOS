@@ -23,8 +23,20 @@ done
 SELFTEST_SOURCES+=(tools/selftest/Stubs.swift tools/selftest/main.swift)
 echo "self-test sources: ${SELFTEST_SOURCES[*]}"
 for f in "${SELFTEST_SOURCES[@]}"; do test -f "$f"; done
-swiftc -O "${SELFTEST_SOURCES[@]}" -o /tmp/haveit-selftest
-/tmp/haveit-selftest /tmp/haveit-test
+set +e
+swiftc -O "${SELFTEST_SOURCES[@]}" -o /tmp/haveit-selftest 2>&1 | tee /tmp/haveit-selftest.log
+SELFTEST_STATUS=${PIPESTATUS[0]}
+if [ "$SELFTEST_STATUS" -eq 0 ]; then
+  /tmp/haveit-selftest /tmp/haveit-test 2>&1 | tee -a /tmp/haveit-selftest.log
+  SELFTEST_STATUS=${PIPESTATUS[0]}
+fi
+set -e
+if [ "$SELFTEST_STATUS" -ne 0 ]; then
+  grep -E "error:|FAIL:|Fatal error|precondition|assert" /tmp/haveit-selftest.log | head -30 | while IFS= read -r line; do
+    echo "::error::$line"
+  done
+  exit "$SELFTEST_STATUS"
+fi
 
 echo "== Decode app icon =="
 python3 - <<'PY'

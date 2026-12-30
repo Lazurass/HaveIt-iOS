@@ -19,12 +19,18 @@ enum PasswordStore {
             kSecMatchLimit as String: kSecMatchLimitAll,
         ]
         var result: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-              let items = result as? [[String: Any]] else { return [] }
-        return items.compactMap { item in
-            guard let data = item[kSecValueData as String] as? Data else { return nil }
-            return String(data: data, encoding: .utf8)
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess
+        else { return [] }
+        if let datas = result as? [Data] {
+            return datas.compactMap { String(data: $0, encoding: .utf8) }
         }
+        if let items = result as? [[String: Any]] {
+            return items.compactMap { item in
+                guard let data = item[kSecValueData as String] as? Data else { return nil }
+                return String(data: data, encoding: .utf8)
+            }
+        }
+        return []
     }
 
     static func save(_ password: String) {
