@@ -501,6 +501,7 @@ struct ArchiveDetailView: View {
     }
 
     private func peek(_ entry: ArchiveEntry) {
+        guard !job.running else { return }
         if isArchiveName(entry.name) {
             guard depth < 5 else {
                 alertMessage = "Nested archive limit reached (5 levels) — extract this one first."
@@ -538,6 +539,7 @@ struct ArchiveDetailView: View {
     }
 
     private func share(_ entry: ArchiveEntry) {
+        guard !job.running else { return }
         let url = archive
         let pass = password.isEmpty ? nil : password
         job.start("Preparing \(entry.name)…")
@@ -573,6 +575,7 @@ struct ArchiveDetailView: View {
     }
 
     private func performExtract(selected: Set<String>?, storageSaver: Bool) {
+        guard !job.running else { return }
         let url = archive
         let pass = password.isEmpty ? nil : password
         let destination = ArchiveEngine.dedupedFolder(
@@ -640,6 +643,7 @@ struct ArchiveDetailView: View {
     }
 
     private func runDoctor() {
+        guard !job.running else { return }
         let url = archive
         let pass = password.isEmpty ? nil : password
         job.start("Doctor scanning…")
@@ -663,6 +667,7 @@ struct ArchiveDetailView: View {
     }
 
     private func runRecover() {
+        guard !job.running else { return }
         let url = archive
         let pass = password.isEmpty ? nil : password
         let destination = ArchiveEngine.dedupedFolder(
@@ -694,6 +699,7 @@ struct ArchiveDetailView: View {
     }
 
     private func runConvert(_ target: ConvertArchive.Target) {
+        guard !job.running else { return }
         let url = archive
         let pass = password.isEmpty ? nil : password
         job.start("Converting to \(target.rawValue)…")
@@ -717,6 +723,7 @@ struct ArchiveDetailView: View {
     }
 
     private func runChecksum() {
+        guard !job.running else { return }
         let url = archive
         job.start("Hashing \(url.lastPathComponent)…")
         showingJob = true

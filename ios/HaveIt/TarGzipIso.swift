@@ -141,7 +141,8 @@ enum TarEngine {
         while pos < data.count {
             guard let space = data[pos...].firstIndex(of: UInt8(ascii: " ")),
                   let length = Int(String(data: data[pos..<space], encoding: .ascii) ?? ""),
-                  length > 0, pos + length <= data.count else { return nil }
+                  length > (space - pos) + 1,
+                  pos + length <= data.count else { return nil }
             let record = data[(space + 1)..<(pos + length)]
             if let text = String(data: Data(record), encoding: .utf8),
                text.hasPrefix("path=") {
@@ -270,8 +271,11 @@ enum IsoEngine {
                 "No ISO9660/Joliet filesystem found (UDF-only ISOs aren't supported).")
         }
         var files: [(path: String, extents: [(extent: Int64, size: Int64)])] = []
+        var visited: Set<Int64> = []
+        var fileCount = 0
         try walk(handle: handle, record: root, prefix: "", isJoliet: isJoliet,
-                 depth: 0, control: control) { path, extents in
+                 depth: 0, control: control, visited: &visited,
+                 fileCount: &fileCount) { path, extents in
             files.append((path, extents))
         }
         return files
@@ -329,9 +333,13 @@ enum IsoEngine {
 
     private static func walk(handle: FileHandle, record: DirRecord, prefix: String,
                              isJoliet: Bool, depth: Int, control: ExtractControl,
+                             visited: inout Set<Int64>, fileCount: inout Int,
                              onFile: (String, [(extent: Int64, size: Int64)]) -> Void) throws {
         guard depth < 32, record.extent >= 0, record.size >= 0,
-              record.size <= 64 * 1024 * 1024 else { return }
+              record.size <= 8 * 1024 * 1024,
+              !visited.contains(record.extent), fileCount < 2_000_000
+        else { return }
+        visited.insert(record.extent)
         try control.check()
         try handle.seek(toOffset: UInt64(record.extent * sectorSize))
         let data = handle.readData(ofLength: Int(record.size))
@@ -339,6 +347,7 @@ enum IsoEngine {
         var pendingMulti: (name: String, extents: [(Int64, Int64)])?
         func flushMulti() {
             if let pending = pendingMulti {
+                fileCount += 1
                 onFile(prefix.isEmpty ? pending.name : prefix + "/" + pending.name,
                        pending.extents.map { (extent: $0.0, size: $0.1) })
                 pendingMulti = nil
@@ -364,7 +373,8 @@ enum IsoEngine {
                 let childPrefix = prefix.isEmpty ? child.name : prefix + "/" + child.name
                 try walk(handle: handle, record: child, prefix: childPrefix,
                          isJoliet: isJoliet, depth: depth + 1,
-                         control: control, onFile: onFile)
+                         control: control, visited: &visited,
+                         fileCount: &fileCount, onFile: onFile)
             } else if child.isMultiExtent {
                 if var pending = pendingMulti, pending.name == child.name {
                     pending.extents.append((child.extent, child.size))
@@ -380,6 +390,7 @@ enum IsoEngine {
                     flushMulti()
                 } else {
                     flushMulti()
+                    fileCount += 1
                     onFile(prefix.isEmpty ? child.name : prefix + "/" + child.name,
                            [(extent: child.extent, size: child.size)])
                 }

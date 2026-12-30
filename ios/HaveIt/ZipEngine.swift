@@ -235,6 +235,15 @@ enum ZipEngine {
         }
     }
 
+    /// Stream-verify one entry (CRC / AES auth) without writing it out.
+    static func verifyEntry(_ entry: ZipEntry, handle: FileHandle,
+                            password: String?,
+                            control: ExtractControl) throws {
+        try extractEntryInner(entry, handle: handle,
+                              to: URL(fileURLWithPath: "/dev/null"),
+                              password: password, control: control, discard: true)
+    }
+
     private static func extractEntryInner(_ entry: ZipEntry, handle: FileHandle,
                                           to target: URL, password: String?,
                                           control: ExtractControl,

@@ -38,7 +38,7 @@ enum SevenZipEngine {
 
 extension SevenZipEngine {
     static func test(_ archive: URL, format: ArchiveFormat,
-                     password: String?) throws {
+                     password: String?) throws -> Bool {
         throw ArchiveError.unsupported("7Z/XZ not available in self-test")
     }
 
