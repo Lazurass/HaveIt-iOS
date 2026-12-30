@@ -11,7 +11,7 @@ enum RarEngine {
     }
 
     static func extractSingle(_ archive: URL, entry: ArchiveEntry,
-password: <redacted>
+                              password: String?) throws -> URL {
         throw ArchiveError.unsupported("RAR not available in self-test")
     }
 
@@ -38,7 +38,7 @@ enum SevenZipEngine {
 
 extension SevenZipEngine {
     static func test(_ archive: URL, format: ArchiveFormat,
-password: <redacted>
+                     password: String?) throws {
         throw ArchiveError.unsupported("7Z/XZ not available in self-test")
     }
 
@@ -47,7 +47,7 @@ password: <redacted>
     }
 
     static func pack7z(files: [(url: URL, archivePath: String)], to output: URL,
-password: <redacted>
+                       password: String?, splitSize: Int64?,
                        control: ExtractControl,
                        progress: @escaping ArchiveEngine.Progress) throws -> [URL] {
         throw ArchiveError.unsupported("7Z pack not available in self-test")

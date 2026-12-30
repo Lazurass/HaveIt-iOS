@@ -224,7 +224,7 @@ do {
     let dest = work.appendingPathComponent("bz2-out")
     let count = try ArchiveEngine.extract(
         dir.appendingPathComponent("single.bz2"), selected: nil, into: dest,
-password: <redacted>
+        password: nil, control: ExtractControl()) { _, _ in }
     let files = try FileManager.default.contentsOfDirectory(atPath: dest.path)
     let content = files.first.map { read(dest.appendingPathComponent($0)) } ?? ""
     check("bz2 extract", count == 1 && content.hasPrefix("bzip2 hello haveit"))
@@ -234,7 +234,7 @@ do {
     let dest = work.appendingPathComponent("tarbz2-out")
     _ = try ArchiveEngine.extract(
         dir.appendingPathComponent("test.tar.bz2"), selected: nil, into: dest,
-password: <redacted>
+        password: nil, control: ExtractControl()) { _, _ in }
     check("tar.bz2 content", read(dest.appendingPathComponent("b.txt"))
         .hasPrefix("tar bz2 hello"))
 } catch { check("tar.bz2 (\(error))", false) }
@@ -276,7 +276,8 @@ do {
         _ = try ZipEngine.extract(dir.appendingPathComponent("aes.zip"),
                                   selected: nil,
                                   into: work.appendingPathComponent("aes-bad"),
-password: <redacted>
+                                  password: "wrong",
+                                  control: ExtractControl()) { _, _ in }
         check("aes-zip wrong password rejected", false)
     } catch ArchiveError.wrongPassword {
         check("aes-zip wrong password rejected", true)
@@ -292,7 +293,7 @@ do {
         splitSize: nil, into: work, control: ExtractControl()) { _, _ in }
     let dest = work.appendingPathComponent("pack-pw-out")
     _ = try ZipEngine.extract(outputs[0], selected: nil, into: dest,
-password: <redacted>
+                              password: "hunter2", control: ExtractControl()) { _, _ in }
     check("pack zip password round-trip",
           read(dest.appendingPathComponent("pack-pw.txt")).hasPrefix("locked pack"))
 } catch { check("pack zip password (\(error))", false) }
@@ -326,7 +327,7 @@ do {
         into: work, control: ExtractControl()) { _, _ in }
     let dest = work.appendingPathComponent("convert-out")
     _ = try ArchiveEngine.extract(converted, selected: nil, into: dest,
-password: <redacted>
+                                  password: nil, control: ExtractControl()) { _, _ in }
     check("convert zip->tar.gz", read(dest.appendingPathComponent("hello.txt"))
         .hasPrefix("hello haveit"))
 } catch { check("convert (\(error))", false) }
