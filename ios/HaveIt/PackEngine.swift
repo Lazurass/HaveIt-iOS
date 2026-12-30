@@ -80,6 +80,19 @@ enum PackEngine {
             return try SevenZipEngine.pack7z(files: files, to: output,
                                              password: password, splitSize: splitSize,
                                              control: control, progress: progress)
+        case .tarGzip:
+            let tarTemp = FileManager.default.temporaryDirectory
+                .appendingPathComponent("haveit-\(UUID().uuidString).tar")
+            defer { try? FileManager.default.removeItem(at: tarTemp) }
+            try TarWriter.writeTar(files: files, to: tarTemp,
+                                   control: control, progress: progress)
+            progress(0.9, "TAR.GZ · gzipping")
+            try GzipWriter.gzip(tarTemp, to: output, control: control)
+            if let splitSize, splitSize > 0,
+               ArchiveEngine.fileSize(output) > splitSize {
+                return try byteSplit(output, partSize: splitSize, control: control)
+            }
+            return [output]
         }
     }
 
